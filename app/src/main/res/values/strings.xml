@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">ALFRED</string>
+    <string name="alfred_accessibility_desc">ALFRED Control runs voice actions like Like, Follow, Subscribe, Skip, Scroll, Back, Install, Screen Read, and Auto Message Send.</string>
+</resources>
