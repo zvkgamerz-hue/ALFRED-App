@@ -26,6 +26,7 @@ import android.provider.AlarmClock
 import android.provider.Settings
 import android.util.Base64
 import android.view.KeyEvent
+import android.view.View
 import android.webkit.CookieManager
 import android.webkit.JavascriptInterface
 import android.webkit.PermissionRequest
@@ -43,19 +44,25 @@ class MainActivity : AppCompatActivity() {
 
     private val APP_URL = "https://ais-pre-3ojxnp3eivkqx7ju4dvefy-936275000782.asia-east1.run.app"
 
-    private lateinit var webView: WebView
+    private lateinit var webView: KeepAliveWebView
     private var activeTrack: AudioTrack? = null
     private var audioFocusRequest: AudioFocusRequest? = null
     private var wakeLock: PowerManager.WakeLock? = null
     private val audioLock = Any()
     private val playbackToken = AtomicInteger(0)
     private val mainHandler = Handler(Looper.getMainLooper())
+    private val appHost: String by lazy {
+        try { Uri.parse(APP_URL).host ?: "" } catch (_: Exception) { "" }
+    }
 
     @Volatile
     private var isForeground: Boolean = true
 
     @Volatile
     private var speechAllowed: Boolean = false
+
+    @Volatile
+    private var keepMicAlive: Boolean = false
 
     private val REQUIRED_PERMS = mutableListOf(
         Manifest.permission.RECORD_AUDIO,
@@ -66,14 +73,29 @@ class MainActivity : AppCompatActivity() {
         }
     }.toTypedArray()
 
+    // Keeps Chromium WebView AudioContext + mic stream alive when Home or Instagram opens
+    private inner class KeepAliveWebView(context: Context) : WebView(context) {
+        override fun onWindowVisibilityChanged(visibility: Int) {
+            if (keepMicAlive && visibility != View.VISIBLE) {
+                super.onWindowVisibilityChanged(View.VISIBLE)
+                return
+            }
+            super.onWindowVisibilityChanged(visibility)
+        }
+    }
+
     @SuppressLint("SetJavaScriptEnabled")
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
 
         requestNeededPermissions()
 
-        webView = WebView(this)
+        webView = KeepAliveWebView(this)
         setContentView(webView)
+
+        val cookieManager = CookieManager.getInstance()
+        cookieManager.setAcceptCookie(true)
+        cookieManager.setAcceptThirdPartyCookies(webView, true)
 
         val settings = webView.settings
         settings.javaScriptEnabled = true
@@ -81,23 +103,16 @@ class MainActivity : AppCompatActivity() {
         settings.databaseEnabled = true
         settings.mediaPlaybackRequiresUserGesture = false
         settings.mixedContentMode = WebSettings.MIXED_CONTENT_ALWAYS_ALLOW
-        settings.cacheMode = WebSettings.LOAD_NO_CACHE
+        settings.cacheMode = WebSettings.LOAD_DEFAULT
         settings.useWideViewPort = true
         settings.loadWithOverviewMode = true
         settings.javaScriptCanOpenWindowsAutomatically = true
         settings.setSupportMultipleWindows(false)
 
-        val cookieManager = CookieManager.getInstance()
-        cookieManager.setAcceptCookie(true)
-        cookieManager.setAcceptThirdPartyCookies(webView, true)
-
-        webView.clearCache(true)
-
         webView.webViewClient = object : WebViewClient() {
             override fun shouldOverrideUrlLoading(view: WebView?, request: WebResourceRequest?): Boolean {
                 val url = request?.url?.toString() ?: return false
-                val userTapped = request.hasGesture()
-                return handleExternalUrl(url, userTapped)
+                return handleExternalUrl(url, request.hasGesture())
             }
 
             @Deprecated("Deprecated in Java")
@@ -119,7 +134,7 @@ class MainActivity : AppCompatActivity() {
         webView.loadUrl(APP_URL)
     }
 
-    private fun handleExternalUrl(url: String, userTapped: Boolean = true): Boolean {
+    private fun handleExternalUrl(url: String, hasGesture: Boolean): Boolean {
         if (url.isBlank()) return false
         return try {
             if (url.startsWith("intent:")) {
@@ -145,20 +160,26 @@ class MainActivity : AppCompatActivity() {
                 return true
             }
 
-            // ऑटो-रीडायरेक्ट और Google AI Studio की लोडिंग हमेशा ALFRED ऐप के अंदर ही रहेगी!
-            if (!userTapped) {
+            // Never kick automatic redirects or AI Studio loading out to Chrome
+            if (!hasGesture) {
                 return false
             }
 
-            val host = (Uri.parse(url).host ?: "").lowercase()
-            val externalHosts = listOf(
-                "youtube.com", "youtu.be", "instagram.com", "wa.me",
-                "api.whatsapp.com", "whatsapp.com", "facebook.com", "fb.com",
-                "t.me", "telegram.me", "telegram.org", "play.google.com",
-                "snapchat.com", "messenger.com", "x.com", "twitter.com",
-                "spotify.com", "maps.google.com", "amazon.in", "flipkart.com", "meesho.com"
-            )
-            if (externalHosts.any { host == it || host.endsWith(".$it") }) {
+            val host = Uri.parse(url).host?.lowercase() ?: ""
+            val isExternalAppHost =
+                host.contains("youtube.com") ||
+                host.contains("youtu.be") ||
+                host.contains("instagram.com") ||
+                host.contains("whatsapp.com") ||
+                host.contains("wa.me") ||
+                host.contains("facebook.com") ||
+                host.contains("t.me") ||
+                host.contains("telegram.me") ||
+                host.contains("play.google.com") ||
+                host.contains("spotify.com") ||
+                host.contains("maps.google.com")
+
+            if (isExternalAppHost || (appHost.isNotBlank() && !host.equals(appHost, ignoreCase = true) && !host.contains("run.app") && !host.contains("google.com") && !host.contains("ai.studio") && !host.contains("gstatic.com") && !host.contains("googleapis.com"))) {
                 startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url)).apply {
                     addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
                 })
@@ -189,11 +210,24 @@ class MainActivity : AppCompatActivity() {
     override fun onPause() {
         isForeground = false
         super.onPause()
-        webView.resumeTimers()
-        mainHandler.postDelayed({ webView.resumeTimers() }, 250L)
+        if (keepMicAlive) {
+            webView.resumeTimers()
+            mainHandler.postDelayed({ if (keepMicAlive) webView.resumeTimers() }, 200L)
+            mainHandler.postDelayed({ if (keepMicAlive) webView.resumeTimers() }, 800L)
+        }
+    }
+
+    override fun onStop() {
+        super.onStop()
+        if (keepMicAlive) {
+            webView.resumeTimers()
+            mainHandler.postDelayed({ if (keepMicAlive) webView.resumeTimers() }, 250L)
+            mainHandler.postDelayed({ if (keepMicAlive) webView.resumeTimers() }, 1000L)
+        }
     }
 
     override fun onDestroy() {
+        keepMicAlive = false
         stopPlaybackInternal()
         super.onDestroy()
     }
@@ -303,9 +337,13 @@ class MainActivity : AppCompatActivity() {
 
         @JavascriptInterface
         fun setBackgroundMic(enabled: Boolean) {
+            keepMicAlive = enabled
             speechAllowed = enabled
             val svcIntent = Intent(this@MainActivity, AlfredMicService::class.java)
             if (enabled) {
+                runOnUiThread {
+                    webView.resumeTimers()
+                }
                 try {
                     if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
                         startForegroundService(svcIntent)
@@ -327,6 +365,7 @@ class MainActivity : AppCompatActivity() {
             stopPlaybackInternal()
         }
 
+        // Direct AudioTrack PCM playback — zero temp files, zero MediaPlayer hangs on Vivo
         @JavascriptInterface
         fun playBase64Wav(base64Wav: String): Boolean {
             if (!speechAllowed || base64Wav.isBlank()) {
