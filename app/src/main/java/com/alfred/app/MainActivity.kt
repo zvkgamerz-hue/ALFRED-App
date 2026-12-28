@@ -10,8 +10,9 @@ import android.content.pm.PackageManager
 import android.hardware.camera2.CameraManager
 import android.media.AudioAttributes
 import android.media.AudioFocusRequest
+import android.media.AudioFormat
 import android.media.AudioManager
-import android.media.MediaPlayer
+import android.media.AudioTrack
 import android.net.ConnectivityManager
 import android.net.NetworkCapabilities
 import android.net.Uri
@@ -35,19 +36,18 @@ import android.webkit.WebViewClient
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.app.ActivityCompat
 import androidx.core.content.ContextCompat
-import java.io.File
-import java.io.FileOutputStream
+import java.util.concurrent.atomic.AtomicInteger
 
 class MainActivity : AppCompatActivity() {
 
     private val APP_URL = "https://ais-pre-3ojxnp3eivkqx7ju4dvefy-936275000782.asia-east1.run.app"
 
     private lateinit var webView: WebView
-    private var mediaPlayer: MediaPlayer? = null
-    private var activeTempWav: File? = null
+    private var activeTrack: AudioTrack? = null
     private var audioFocusRequest: AudioFocusRequest? = null
     private var wakeLock: PowerManager.WakeLock? = null
     private val audioLock = Any()
+    private val playbackToken = AtomicInteger(0)
     private val mainHandler = Handler(Looper.getMainLooper())
     private val appHost: String by lazy {
         try { Uri.parse(APP_URL).host ?: "" } catch (_: Exception) { "" }
@@ -122,8 +122,7 @@ class MainActivity : AppCompatActivity() {
             if (url.startsWith("intent:")) {
                 val intent = Intent.parseUri(url, Intent.URI_INTENT_SCHEME)
                 intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-                val resolved = packageManager.resolveActivity(intent, 0)
-                if (resolved != null) {
+                if (packageManager.resolveActivity(intent, 0) != null) {
                     startActivity(intent)
                 } else {
                     val fallback = intent.getStringExtra("browser_fallback_url")
@@ -248,22 +247,22 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun stopPlaybackInternal() {
+        playbackToken.incrementAndGet()
         synchronized(audioLock) {
-            try {
-                mediaPlayer?.setOnCompletionListener(null)
-                mediaPlayer?.setOnErrorListener(null)
-                if (mediaPlayer?.isPlaying == true) {
-                    mediaPlayer?.stop()
-                }
-            } catch (_: Exception) {}
-            try {
-                mediaPlayer?.release()
-            } catch (_: Exception) {}
-            mediaPlayer = null
-            try {
-                activeTempWav?.delete()
-            } catch (_: Exception) {}
-            activeTempWav = null
+            val t = activeTrack
+            activeTrack = null
+            if (t != null) {
+                try {
+                    if (t.playState == AudioTrack.PLAYSTATE_PLAYING) {
+                        t.pause()
+                        t.flush()
+                        t.stop()
+                    }
+                } catch (_: Exception) {}
+                try {
+                    t.release()
+                } catch (_: Exception) {}
+            }
         }
         val am = getSystemService(Context.AUDIO_SERVICE) as AudioManager
         abandonAudioFocus(am)
@@ -276,25 +275,6 @@ class MainActivity : AppCompatActivity() {
                 "window.__alfredOnNativeAudioDone && window.__alfredOnNativeAudioDone();",
                 null
             )
-        }
-    }
-
-    private fun launchByPackageOrUrl(pkg: String, url: String): Boolean {
-        return try {
-            if (pkg.isNotBlank()) {
-                val launch = packageManager.getLaunchIntentForPackage(pkg)
-                if (launch != null) {
-                    launch.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-                    startActivity(launch)
-                    return true
-                }
-            }
-            if (url.isNotBlank()) {
-                return handleExternalUrl(url)
-            }
-            false
-        } catch (_: Exception) {
-            false
         }
     }
 
@@ -338,6 +318,7 @@ class MainActivity : AppCompatActivity() {
             stopPlaybackInternal()
         }
 
+        // Direct AudioTrack PCM playback — zero temp files, zero MediaPlayer hangs on Vivo!
         @JavascriptInterface
         fun playBase64Wav(base64Wav: String): Boolean {
             if (!speechAllowed || base64Wav.isBlank()) {
@@ -345,49 +326,81 @@ class MainActivity : AppCompatActivity() {
             }
             return try {
                 stopPlaybackInternal()
-                acquirePlayWakeLock()
-
+                val myToken = playbackToken.incrementAndGet()
                 val bytes = Base64.decode(base64Wav, Base64.DEFAULT)
-                val tempFile = File(cacheDir, "alfred_reply_${System.currentTimeMillis()}.wav")
-                FileOutputStream(tempFile).use { it.write(bytes) }
+                val isWav = bytes.size > 44 &&
+                    bytes[0] == 'R'.code.toByte() &&
+                    bytes[1] == 'I'.code.toByte() &&
+                    bytes[2] == 'F'.code.toByte() &&
+                    bytes[3] == 'F'.code.toByte()
+
+                val sampleRate = if (isWav) {
+                    val sr = (bytes[24].toInt() and 0xFF) or
+                        ((bytes[25].toInt() and 0xFF) shl 8) or
+                        ((bytes[26].toInt() and 0xFF) shl 16) or
+                        ((bytes[27].toInt() and 0xFF) shl 24)
+                    if (sr in 8000..48000) sr else 24000
+                } else 24000
+
+                val pcmOffset = if (isWav) 44 else 0
+                val rawLen = bytes.size - pcmOffset
+                val evenLen = rawLen - (rawLen % 2)
+                if (evenLen <= 0) return false
 
                 val am = getSystemService(Context.AUDIO_SERVICE) as AudioManager
                 requestDuckAudioFocus(am)
+                acquirePlayWakeLock()
 
-                val mp = MediaPlayer()
                 val attrs = AudioAttributes.Builder()
                     .setUsage(AudioAttributes.USAGE_MEDIA)
                     .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
                     .build()
-                mp.setAudioAttributes(attrs)
-                mp.setWakeMode(applicationContext, PowerManager.PARTIAL_WAKE_LOCK)
-                mp.setDataSource(tempFile.absolutePath)
-                mp.prepare()
-                mp.setVolume(1.0f, 1.0f)
+                val format = AudioFormat.Builder()
+                    .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
+                    .setSampleRate(sampleRate)
+                    .setChannelMask(AudioFormat.CHANNEL_OUT_MONO)
+                    .build()
+                val minBuf = AudioTrack.getMinBufferSize(
+                    sampleRate,
+                    AudioFormat.CHANNEL_OUT_MONO,
+                    AudioFormat.ENCODING_PCM_16BIT
+                ).coerceAtLeast(4096)
 
-                if (!speechAllowed) {
-                    mp.release()
-                    tempFile.delete()
-                    abandonAudioFocus(am)
-                    releasePlayWakeLock()
-                    return false
-                }
-
-                mp.setOnCompletionListener {
-                    stopPlaybackInternal()
-                    notifyNativeAudioDone()
-                }
-                mp.setOnErrorListener { _, _, _ ->
-                    stopPlaybackInternal()
-                    notifyNativeAudioDone()
-                    true
-                }
-
+                val track = AudioTrack(
+                    attrs,
+                    format,
+                    minBuf,
+                    AudioTrack.MODE_STREAM,
+                    AudioManager.AUDIO_SESSION_ID_GENERATE
+                )
+                track.setVolume(1.0f)
                 synchronized(audioLock) {
-                    activeTempWav = tempFile
-                    mediaPlayer = mp
+                    activeTrack = track
                 }
-                mp.start()
+                track.play()
+
+                Thread {
+                    try {
+                        var offset = pcmOffset
+                        val end = pcmOffset + evenLen
+                        val chunk = 4096
+                        while (offset < end && speechAllowed && playbackToken.get() == myToken) {
+                            val toWrite = minOf(chunk, end - offset)
+                            val written = track.write(bytes, offset, toWrite)
+                            if (written <= 0) break
+                            offset += written
+                        }
+                        if (playbackToken.get() == myToken) {
+                            Thread.sleep(160L)
+                        }
+                    } catch (_: Exception) {
+                    } finally {
+                        if (playbackToken.get() == myToken) {
+                            stopPlaybackInternal()
+                            notifyNativeAudioDone()
+                        }
+                    }
+                }.start()
                 true
             } catch (_: Exception) {
                 stopPlaybackInternal()
@@ -396,7 +409,6 @@ class MainActivity : AppCompatActivity() {
             }
         }
 
-        // Exact 3-arg bridge for openApp
         @JavascriptInterface
         fun openApp(appName: String, url: String, pkg: String) {
             if (url.startsWith("intent:")) {
@@ -404,14 +416,20 @@ class MainActivity : AppCompatActivity() {
                 return
             }
             if (pkg.isNotBlank()) {
-                if (launchByPackageOrUrl(pkg, "")) return
+                try {
+                    val launch = packageManager.getLaunchIntentForPackage(pkg)
+                    if (launch != null) {
+                        launch.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                        startActivity(launch)
+                        return
+                    }
+                } catch (_: Exception) {}
             }
             if (url.isNotBlank()) {
                 handleExternalUrl(url)
             }
         }
 
-        // Exact 6-arg bridge matching appLauncher.ts!
         @JavascriptInterface
         fun openAppSmart(
             appName: String,
@@ -423,7 +441,6 @@ class MainActivity : AppCompatActivity() {
         ) {
             val pkgs = pkgsCsv.split(",").map { it.trim() }.filter { it.isNotBlank() }
 
-            // 1. Try native intent: URI first (Gallery, Settings, Camera, etc.)
             if (intentUri.isNotBlank()) {
                 try {
                     val intent = Intent.parseUri(intentUri, Intent.URI_INTENT_SCHEME)
@@ -435,7 +452,6 @@ class MainActivity : AppCompatActivity() {
                 } catch (_: Exception) {}
             }
 
-            // 2. If user asked to search inside the app, open search URL directly inside the installed app
             if (query.isNotBlank() && webUrl.isNotBlank()) {
                 for (p in pkgs) {
                     try {
@@ -453,7 +469,6 @@ class MainActivity : AppCompatActivity() {
                 return
             }
 
-            // 3. Otherwise launch the installed original app directly
             for (p in pkgs) {
                 try {
                     val launch = packageManager.getLaunchIntentForPackage(p)
@@ -465,7 +480,6 @@ class MainActivity : AppCompatActivity() {
                 } catch (_: Exception) {}
             }
 
-            // 4. Not installed -> open Play Store link (or fallback web URL)
             if (playStoreUrl.isNotBlank()) {
                 try {
                     startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(playStoreUrl)).apply {
@@ -490,9 +504,7 @@ class MainActivity : AppCompatActivity() {
         }
 
         @JavascriptInterface
-        fun isAccessibilityEnabled(): Boolean {
-            return AlfredAccessibilityService.instance != null
-        }
+        fun isAccessibilityEnabled(): Boolean = AlfredAccessibilityService.instance != null
 
         @JavascriptInterface
         fun openAccessibilitySettings() {
@@ -509,7 +521,6 @@ class MainActivity : AppCompatActivity() {
             return svc.performCommand(action)
         }
 
-        // Exact 4-arg bridge matching appLauncher.ts!
         @JavascriptInterface
         fun sendMessage(pkg: String, recipient: String, message: String, phone: String): Boolean {
             val svc = AlfredAccessibilityService.instance ?: return false
@@ -517,9 +528,7 @@ class MainActivity : AppCompatActivity() {
         }
 
         @JavascriptInterface
-        fun readScreenText(): String {
-            return AlfredAccessibilityService.instance?.readVisibleScreenText() ?: ""
-        }
+        fun readScreenText(): String = AlfredAccessibilityService.instance?.readVisibleScreenText() ?: ""
 
         @JavascriptInterface
         fun setAlarm(hour: Int, minute: Int, label: String) {
@@ -570,11 +579,7 @@ class MainActivity : AppCompatActivity() {
                         this@MainActivity,
                         Manifest.permission.CALL_PHONE
                     ) == PackageManager.PERMISSION_GRANTED
-                ) {
-                    Intent.ACTION_CALL
-                } else {
-                    Intent.ACTION_DIAL
-                }
+                ) Intent.ACTION_CALL else Intent.ACTION_DIAL
                 startActivity(Intent(action, Uri.parse("tel:$clean")).apply {
                     addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
                 })
