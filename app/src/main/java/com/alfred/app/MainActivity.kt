@@ -9,6 +9,7 @@ import android.content.Intent
 import android.content.pm.PackageManager
 import android.hardware.camera2.CameraManager
 import android.media.AudioAttributes
+import android.media.AudioFocusRequest
 import android.media.AudioManager
 import android.media.MediaPlayer
 import android.net.ConnectivityManager
@@ -17,16 +18,16 @@ import android.net.Uri
 import android.os.BatteryManager
 import android.os.Build
 import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
 import android.os.PowerManager
 import android.provider.AlarmClock
 import android.provider.Settings
-import android.telecom.TelecomManager
 import android.util.Base64
-import android.view.View
+import android.view.KeyEvent
 import android.webkit.JavascriptInterface
 import android.webkit.PermissionRequest
 import android.webkit.WebChromeClient
-import android.webkit.WebResourceRequest
 import android.webkit.WebSettings
 import android.webkit.WebView
 import android.webkit.WebViewClient
@@ -38,439 +39,386 @@ import java.io.FileOutputStream
 
 class MainActivity : AppCompatActivity() {
 
+    private val APP_URL = "https://ais-pre-3ojxnp3eivkqx7ju4dvefy-936275000782.asia-east1.run.app"
+
     private lateinit var webView: WebView
-    private val alfredUrl = "https://ais-pre-3ojxnp3eivkqx7ju4dvefy-936275000782.asia-east1.run.app"
+    private var mediaPlayer: MediaPlayer? = null
+    private var activeTempWav: File? = null
+    private var audioFocusRequest: AudioFocusRequest? = null
+    private var wakeLock: PowerManager.WakeLock? = null
+    private val audioLock = Any()
+    private val mainHandler = Handler(Looper.getMainLooper())
 
     @Volatile
-    private var isAppVisible: Boolean = true
+    private var isForeground: Boolean = true
 
     @Volatile
-    private var keepAliveInBackground: Boolean = true
+    private var speechAllowed: Boolean = false
 
-    private var nativePlayer: MediaPlayer? = null
-
-    private inner class KeepAliveWebView(context: Context) : WebView(context) {
-        override fun onWindowVisibilityChanged(visibility: Int) {
-            if (keepAliveInBackground) {
-                super.onWindowVisibilityChanged(View.VISIBLE)
-            } else {
-                super.onWindowVisibilityChanged(visibility)
-            }
+    private val REQUIRED_PERMS = mutableListOf(
+        Manifest.permission.RECORD_AUDIO,
+        Manifest.permission.CALL_PHONE
+    ).apply {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            add(Manifest.permission.POST_NOTIFICATIONS)
         }
-    }
+    }.toTypedArray()
 
     @SuppressLint("SetJavaScriptEnabled")
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
 
-        webView = KeepAliveWebView(this)
+        requestNeededPermissions()
+
+        webView = WebView(this)
         setContentView(webView)
 
         val settings = webView.settings
         settings.javaScriptEnabled = true
         settings.domStorageEnabled = true
+        settings.databaseEnabled = true
         settings.mediaPlaybackRequiresUserGesture = false
-        settings.cacheMode = WebSettings.LOAD_DEFAULT
-        settings.allowFileAccess = true
+        settings.mixedContentMode = WebSettings.MIXED_CONTENT_ALWAYS_ALLOW
+        settings.cacheMode = WebSettings.LOAD_NO_CACHE
+        settings.useWideViewPort = true
+        settings.loadWithOverviewMode = true
 
-        webView.addJavascriptInterface(AlfredBridge(), "Android")
-
-        webView.webChromeClient = object : WebChromeClient() {
-            override fun onPermissionRequest(request: PermissionRequest?) {
-                runOnUiThread {
-                    try {
-                        request?.grant(request.resources)
-                    } catch (_: Throwable) {
-                    }
-                }
-            }
-        }
+        // पुराना कैश्ड वेब कोड हटाकर हमेशा नया वर्शन लोड करें
+        webView.clearCache(true)
 
         webView.webViewClient = object : WebViewClient() {
-            override fun shouldOverrideUrlLoading(view: WebView?, request: WebResourceRequest?): Boolean {
-                val url = request?.url?.toString() ?: return false
-                if ((url.startsWith("http://") || url.startsWith("https://")) && url.contains("asia-east1.run.app")) {
+            override fun shouldOverrideUrlLoading(view: WebView?, url: String?): Boolean {
+                if (url.isNullOrBlank()) return false
+                if (url.startsWith("http://") || url.startsWith("https://")) {
                     return false
                 }
                 return try {
-                    val intent = if (url.startsWith("intent:")) {
-                        Intent.parseUri(url, Intent.URI_INTENT_SCHEME)
-                    } else {
-                        Intent(Intent.ACTION_VIEW, Uri.parse(url))
-                    }
-                    intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-                    startActivity(intent)
+                    startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url)))
                     true
-                } catch (_: Throwable) {
-                    false
+                } catch (_: Exception) {
+                    true
                 }
             }
         }
 
-        requestNeededPermissions()
-        requestBatteryOptimizationExemption()
-        if (hasMicPermission()) startMicService(true)
+        webView.webChromeClient = object : WebChromeClient() {
+            override fun onPermissionRequest(request: PermissionRequest) {
+                runOnUiThread {
+                    request.grant(request.resources)
+                }
+            }
+        }
 
-        webView.loadUrl(alfredUrl)
+        webView.addJavascriptInterface(AlfredBridge(), "Android")
+        webView.loadUrl(APP_URL)
     }
 
-    override fun onRequestPermissionsResult(
-        requestCode: Int,
-        permissions: Array<out String>,
-        grantResults: IntArray
-    ) {
-        super.onRequestPermissionsResult(requestCode, permissions, grantResults)
-        if (requestCode == 1001 && hasMicPermission() && keepAliveInBackground) {
-            startMicService(true)
+    private fun requestNeededPermissions() {
+        val missing = REQUIRED_PERMS.filter {
+            ContextCompat.checkSelfPermission(this, it) != PackageManager.PERMISSION_GRANTED
+        }
+        if (missing.isNotEmpty()) {
+            ActivityCompat.requestPermissions(this, missing.toTypedArray(), 101)
         }
     }
 
     override fun onResume() {
         super.onResume()
-        isAppVisible = true
-        try {
-            webView.onResume()
-            webView.resumeTimers()
-            webView.evaluateJavascript("if(window.__alfredOnAppResume) window.__alfredOnAppResume();", null)
-        } catch (_: Throwable) {
-        }
+        isForeground = true
+        webView.resumeTimers()
+        webView.evaluateJavascript("window.__alfredOnAppResume && window.__alfredOnAppResume();", null)
     }
 
     override fun onPause() {
-        isAppVisible = false
+        isForeground = false
         super.onPause()
+        // Vivo WebView बैकग्राउंड में JS टाइमर रोकता है — super.onPause() के तुरंत बाद दोबारा चालू रखें
+        webView.resumeTimers()
+        mainHandler.postDelayed({ webView.resumeTimers() }, 250L)
     }
 
     override fun onDestroy() {
-        try {
-            nativePlayer?.release()
-            nativePlayer = null
-        } catch (_: Throwable) {
-        }
+        stopPlaybackInternal()
         super.onDestroy()
     }
 
-    private fun hasMicPermission(): Boolean {
-        return ContextCompat.checkSelfPermission(
-            this,
-            Manifest.permission.RECORD_AUDIO
-        ) == PackageManager.PERMISSION_GRANTED
+    private fun acquirePlayWakeLock() {
+        try {
+            if (wakeLock == null) {
+                val pm = getSystemService(Context.POWER_SERVICE) as PowerManager
+                wakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "alfred:tts_lock")
+                wakeLock?.setReferenceCounted(false)
+            }
+            if (wakeLock?.isHeld == false) {
+                wakeLock?.acquire(25_000L)
+            }
+        } catch (_: Exception) {}
     }
 
-    private fun startMicService(enable: Boolean) {
-        if (enable && !hasMicPermission()) return
+    private fun releasePlayWakeLock() {
         try {
-            val intent = Intent(this, AlfredMicService::class.java).apply {
-                action = if (enable) AlfredMicService.ACTION_START else AlfredMicService.ACTION_STOP
+            if (wakeLock?.isHeld == true) {
+                wakeLock?.release()
             }
-            if (enable) {
-                ContextCompat.startForegroundService(this, intent)
+        } catch (_: Exception) {}
+    }
+
+    private fun requestDuckAudioFocus(am: AudioManager) {
+        try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                val attrs = AudioAttributes.Builder()
+                    .setUsage(AudioAttributes.USAGE_MEDIA)
+                    .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
+                    .build()
+                val req = AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN_TRANSIENT_MAY_DUCK)
+                    .setAudioAttributes(attrs)
+                    .setWillPauseWhenDucked(false)
+                    .build()
+                audioFocusRequest = req
+                am.requestAudioFocus(req)
             } else {
-                startService(intent)
+                @Suppress("DEPRECATION")
+                am.requestAudioFocus(
+                    null,
+                    AudioManager.STREAM_MUSIC,
+                    AudioManager.AUDIOFOCUS_GAIN_TRANSIENT_MAY_DUCK
+                )
             }
-        } catch (_: Throwable) {
-        }
+        } catch (_: Exception) {}
     }
 
-    private fun requestNeededPermissions() {
-        val perms = mutableListOf(
-            Manifest.permission.RECORD_AUDIO,
-            Manifest.permission.CAMERA,
-            Manifest.permission.CALL_PHONE,
-            Manifest.permission.READ_PHONE_STATE,
-            Manifest.permission.READ_CONTACTS
-        )
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-            perms.add(Manifest.permission.ANSWER_PHONE_CALLS)
-        }
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-            perms.add(Manifest.permission.POST_NOTIFICATIONS)
-        }
-        val missing = perms.filter {
-            ContextCompat.checkSelfPermission(this, it) != PackageManager.PERMISSION_GRANTED
-        }
-        if (missing.isNotEmpty()) {
-            ActivityCompat.requestPermissions(this, missing.toTypedArray(), 1001)
-        }
-    }
-
-    @SuppressLint("BatteryLife")
-    private fun requestBatteryOptimizationExemption() {
+    private fun abandonAudioFocus(am: AudioManager) {
         try {
-            val pm = getSystemService(Context.POWER_SERVICE) as PowerManager
-            if (!pm.isIgnoringBatteryOptimizations(packageName)) {
-                val intent = Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS).apply {
-                    data = Uri.parse("package:$packageName")
-                }
-                startActivity(intent)
-            }
-        } catch (_: Throwable) {
-        }
-    }
-
-    private fun openPlayStorePage(pkg: String, appName: String) {
-        try {
-            val marketUri = if (pkg.isNotBlank()) {
-                "market://details?id=$pkg"
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                audioFocusRequest?.let { am.abandonAudioFocusRequest(it) }
+                audioFocusRequest = null
             } else {
-                "market://search?q=${Uri.encode(appName)}&c=apps"
+                @Suppress("DEPRECATION")
+                am.abandonAudioFocus(null)
             }
-            val i = Intent(Intent.ACTION_VIEW, Uri.parse(marketUri)).apply {
-                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-            }
-            startActivity(i)
-        } catch (_: Throwable) {
+        } catch (_: Exception) {}
+    }
+
+    private fun stopPlaybackInternal() {
+        synchronized(audioLock) {
             try {
-                val webUri = if (pkg.isNotBlank()) {
-                    "https://play.google.com/store/apps/details?id=$pkg"
-                } else {
-                    "https://play.google.com/store/search?q=${Uri.encode(appName)}&c=apps"
+                mediaPlayer?.setOnPreparedListener(null)
+                mediaPlayer?.setOnCompletionListener(null)
+                mediaPlayer?.setOnErrorListener(null)
+                if (mediaPlayer?.isPlaying == true) {
+                    mediaPlayer?.stop()
                 }
-                val i = Intent(Intent.ACTION_VIEW, Uri.parse(webUri)).apply {
-                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-                }
-                startActivity(i)
-            } catch (_: Throwable) {
-            }
+            } catch (_: Exception) {}
+            try {
+                mediaPlayer?.release()
+            } catch (_: Exception) {}
+            mediaPlayer = null
+            try {
+                activeTempWav?.delete()
+            } catch (_: Exception) {}
+            activeTempWav = null
+        }
+        val am = getSystemService(Context.AUDIO_SERVICE) as AudioManager
+        abandonAudioFocus(am)
+        releasePlayWakeLock()
+    }
+
+    private fun notifyNativeAudioDone() {
+        runOnUiThread {
+            webView.evaluateJavascript(
+                "window.__alfredOnNativeAudioDone && window.__alfredOnNativeAudioDone();",
+                null
+            )
         }
     }
 
     inner class AlfredBridge {
 
         @JavascriptInterface
-        fun isAppInForeground(): Boolean = isAppVisible
+        fun isAppInForeground(): Boolean = isForeground
 
         @JavascriptInterface
-        fun setBackgroundMic(enabled: Boolean) {
-            keepAliveInBackground = enabled
-            startMicService(enabled)
+        fun setSpeechAllowed(allowed: Boolean) {
+            speechAllowed = allowed
+            if (!allowed) {
+                stopPlaybackInternal()
+                notifyNativeAudioDone()
+            }
         }
 
         @JavascriptInterface
-        fun isAppInstalled(pkg: String): Boolean {
-            if (pkg.isBlank()) return false
-            return try {
-                packageManager.getLaunchIntentForPackage(pkg) != null
-            } catch (_: Throwable) {
-                false
+        fun setBackgroundMic(enabled: Boolean) {
+            speechAllowed = enabled
+            val svcIntent = Intent(this@MainActivity, AlfredMicService::class.java)
+            if (enabled) {
+                try {
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                        startForegroundService(svcIntent)
+                    } else {
+                        startService(svcIntent)
+                    }
+                } catch (_: Exception) {}
+            } else {
+                stopPlaybackInternal()
+                notifyNativeAudioDone()
+                try {
+                    stopService(svcIntent)
+                } catch (_: Exception) {}
             }
+        }
+
+        @JavascriptInterface
+        fun stopNativeAudio() {
+            stopPlaybackInternal()
         }
 
         @JavascriptInterface
         fun playBase64Wav(base64Wav: String): Boolean {
+            // माइक बंद है तो बैकग्राउंड में बिल्कुल नहीं बोलेगा
+            if (!speechAllowed || base64Wav.isBlank()) {
+                return false
+            }
             return try {
-                val clean = base64Wav.substringAfter("base64,", base64Wav)
-                val bytes = Base64.decode(clean, Base64.DEFAULT)
-                val temp = File(cacheDir, "alfred_reply.wav")
-                FileOutputStream(temp).use { it.write(bytes) }
-                runOnUiThread {
-                    try {
-                        nativePlayer?.release()
-                        nativePlayer = MediaPlayer().apply {
-                            setAudioAttributes(
-                                AudioAttributes.Builder()
-                                    .setUsage(AudioAttributes.USAGE_ASSISTANT)
-                                    .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
-                                    .build()
-                            )
-                            setDataSource(temp.absolutePath)
-                            setOnCompletionListener {
-                                try {
-                                    it.release()
-                                    if (nativePlayer === it) nativePlayer = null
-                                    webView.evaluateJavascript("if(window.__alfredOnNativeAudioDone) window.__alfredOnNativeAudioDone();", null)
-                                } catch (_: Throwable) {
-                                }
-                            }
-                            setOnErrorListener { mp, _, _ ->
-                                try {
-                                    mp.release()
-                                    if (nativePlayer === mp) nativePlayer = null
-                                    webView.evaluateJavascript("if(window.__alfredOnNativeAudioDone) window.__alfredOnNativeAudioDone();", null)
-                                } catch (_: Throwable) {
-                                }
-                                true
-                            }
-                            prepare()
-                            start()
-                        }
-                    } catch (_: Throwable) {
-                        webView.evaluateJavascript("if(window.__alfredOnNativeAudioDone) window.__alfredOnNativeAudioDone();", null)
-                    }
+                stopPlaybackInternal()
+                acquirePlayWakeLock()
+
+                val bytes = Base64.decode(base64Wav, Base64.DEFAULT)
+                val tempFile = File(cacheDir, "alfred_reply_${System.currentTimeMillis()}.wav")
+                FileOutputStream(tempFile).use { it.write(bytes) }
+
+                val am = getSystemService(Context.AUDIO_SERVICE) as AudioManager
+                requestDuckAudioFocus(am)
+
+                val mp = MediaPlayer()
+                val attrs = AudioAttributes.Builder()
+                    .setUsage(AudioAttributes.USAGE_MEDIA)
+                    .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
+                    .build()
+                mp.setAudioAttributes(attrs)
+                mp.setWakeMode(this@MainActivity, PowerManager.PARTIAL_WAKE_LOCK)
+                mp.setVolume(1.0f, 1.0f)
+
+                // absolutePath + JavaBridge बैकग्राउंड थ्रेड पर सीधा prepare() — Vivo पर कभी चुप नहीं होगा
+                mp.setDataSource(tempFile.absolutePath)
+                mp.prepare()
+
+                if (!speechAllowed) {
+                    mp.release()
+                    tempFile.delete()
+                    abandonAudioFocus(am)
+                    releasePlayWakeLock()
+                    return false
                 }
+
+                mp.setOnCompletionListener {
+                    stopPlaybackInternal()
+                    notifyNativeAudioDone()
+                }
+                mp.setOnErrorListener { _, _, _ ->
+                    stopPlaybackInternal()
+                    notifyNativeAudioDone()
+                    true
+                }
+
+                synchronized(audioLock) {
+                    activeTempWav = tempFile
+                    mediaPlayer = mp
+                }
+                mp.start()
                 true
-            } catch (_: Throwable) {
+            } catch (_: Exception) {
+                stopPlaybackInternal()
+                notifyNativeAudioDone()
                 false
             }
-        }
-
-        @JavascriptInterface
-        fun isAccessibilityEnabled(): Boolean = AlfredAccessibilityService.isConnected()
-
-        @JavascriptInterface
-        fun openAccessibilitySettings() {
-            try {
-                val intent = Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS).apply {
-                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-                }
-                startActivity(intent)
-            } catch (_: Throwable) {
-            }
-        }
-
-        @JavascriptInterface
-        fun performAction(action: String, extra: String): Boolean {
-            return AlfredAccessibilityService.instance?.runAction(action) ?: false
-        }
-
-        @JavascriptInterface
-        fun clickText(label: String): Boolean {
-            return AlfredAccessibilityService.instance?.clickText(label) ?: false
-        }
-
-        @JavascriptInterface
-        fun readScreenText(): String {
-            return AlfredAccessibilityService.instance?.readScreenText() ?: ""
-        }
-
-        @JavascriptInterface
-        fun sendMessage(pkg: String, recipient: String, message: String, phone: String): Boolean {
-            return AlfredAccessibilityService.instance?.sendAutoMessage(pkg, recipient, message, phone) ?: false
         }
 
         @JavascriptInterface
         fun openApp(appName: String, url: String, pkg: String) {
-            openAppSmart(appName, url, pkg, "", "", "")
-        }
-
-        @JavascriptInterface
-        fun openAppSmart(
-            appName: String,
-            webUrl: String,
-            pkgsCsv: String,
-            query: String,
-            playStoreUrl: String,
-            intentUri: String
-        ) {
             try {
-                if (intentUri.isNotBlank() && query.isBlank()) {
+                if (pkg.isNotBlank()) {
+                    val launch = packageManager.getLaunchIntentForPackage(pkg)
+                    if (launch != null) {
+                        launch.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                        startActivity(launch)
+                        return
+                    }
+                }
+                if (url.isNotBlank()) {
+                    val intent = Intent(Intent.ACTION_VIEW, Uri.parse(url))
+                    intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                    startActivity(intent)
+                }
+            } catch (_: Exception) {}
+        }
+
+        @JavascriptInterface
+        fun openAppSmart(appName: String, pkg: String, deepLink: String, webUrl: String, query: String) {
+            try {
+                if (deepLink.isNotBlank()) {
                     try {
-                        val intent = Intent.parseUri(intentUri, Intent.URI_INTENT_SCHEME).apply {
-                            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-                        }
-                        startActivity(intent)
+                        val dlIntent = Intent(Intent.ACTION_VIEW, Uri.parse(deepLink))
+                        if (pkg.isNotBlank()) dlIntent.setPackage(pkg)
+                        dlIntent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                        startActivity(dlIntent)
                         return
-                    } catch (_: Throwable) {
-                    }
+                    } catch (_: Exception) {}
                 }
-
-                val pkgs = pkgsCsv.split(",").map { it.trim() }.filter { it.isNotEmpty() }
-                if (query.isNotBlank() && webUrl.isNotBlank()) {
-                    val searchIntent = Intent(Intent.ACTION_VIEW, Uri.parse(webUrl)).apply {
-                        addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-                    }
-                    try {
-                        startActivity(searchIntent)
-                        return
-                    } catch (_: Throwable) {
-                    }
-                }
-
-                for (p in pkgs) {
-                    val li = packageManager.getLaunchIntentForPackage(p)
-                    if (li != null) {
-                        li.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-                        startActivity(li)
-                        if (query.isNotBlank()) {
-                            AlfredAccessibilityService.instance?.autoSearchInApp(query)
-                        }
+                if (pkg.isNotBlank()) {
+                    val launch = packageManager.getLaunchIntentForPackage(pkg)
+                    if (launch != null) {
+                        launch.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                        startActivity(launch)
                         return
                     }
                 }
-
-                if (playStoreUrl.isNotBlank() || pkgs.isNotEmpty()) {
-                    openPlayStorePage(pkgs.firstOrNull() ?: "", appName)
-                    return
-                }
-
                 if (webUrl.isNotBlank()) {
-                    val fallback = Intent(Intent.ACTION_VIEW, Uri.parse(webUrl)).apply {
-                        addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-                    }
-                    startActivity(fallback)
+                    val viewIntent = Intent(Intent.ACTION_VIEW, Uri.parse(webUrl))
+                    viewIntent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                    startActivity(viewIntent)
                 }
-            } catch (_: Throwable) {
-            }
+            } catch (_: Exception) {}
         }
 
         @JavascriptInterface
-        fun getBatteryLevel(): Int {
+        fun isAppInstalled(pkg: String): Boolean {
             return try {
-                val bm = getSystemService(Context.BATTERY_SERVICE) as BatteryManager
-                bm.getIntProperty(BatteryManager.BATTERY_PROPERTY_CAPACITY)
-            } catch (_: Throwable) {
-                -1
-            }
-        }
-
-        @JavascriptInterface
-        fun getNetworkStatus(): String {
-            return try {
-                val cm = getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
-                val network = cm.activeNetwork ?: return "offline"
-                val caps = cm.getNetworkCapabilities(network) ?: return "offline"
-                when {
-                    caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) -> "wifi"
-                    caps.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR) -> "mobile"
-                    caps.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET) -> "ethernet"
-                    else -> "online"
-                }
-            } catch (_: Throwable) {
-                "unknown"
-            }
-        }
-
-        @JavascriptInterface
-        fun adjustVolume(direction: String): Boolean {
-            return try {
-                val am = getSystemService(Context.AUDIO_SERVICE) as AudioManager
-                val flag = if (direction == "up") AudioManager.ADJUST_RAISE else AudioManager.ADJUST_LOWER
-                am.adjustStreamVolume(AudioManager.STREAM_MUSIC, flag, AudioManager.FLAG_SHOW_UI)
+                packageManager.getPackageInfo(pkg, 0)
                 true
-            } catch (_: Throwable) {
+            } catch (_: Exception) {
                 false
             }
         }
 
         @JavascriptInterface
-        fun callAction(action: String): Boolean {
-            return try {
-                when (action) {
-                    "answer" -> {
-                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                            val tm = getSystemService(Context.TELECOM_SERVICE) as TelecomManager
-                            tm.acceptRingingCall()
-                            true
-                        } else false
-                    }
-                    "end" -> {
-                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
-                            val tm = getSystemService(Context.TELECOM_SERVICE) as TelecomManager
-                            @Suppress("DEPRECATION")
-                            tm.endCall()
-                        } else false
-                    }
-                    "speaker" -> {
-                        val am = getSystemService(Context.AUDIO_SERVICE) as AudioManager
-                        @Suppress("DEPRECATION")
-                        am.isSpeakerphoneOn = !am.isSpeakerphoneOn
-                        true
-                    }
-                    else -> false
-                }
-            } catch (_: Throwable) {
-                false
-            }
+        fun isAccessibilityEnabled(): Boolean {
+            return AlfredAccessibilityService.instance != null
+        }
+
+        @JavascriptInterface
+        fun openAccessibilitySettings() {
+            try {
+                val intent = Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS)
+                intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                startActivity(intent)
+            } catch (_: Exception) {}
+        }
+
+        @JavascriptInterface
+        fun performAction(action: String, extra: String): Boolean {
+            val svc = AlfredAccessibilityService.instance ?: return false
+            return svc.performCommand(action)
+        }
+
+        @JavascriptInterface
+        fun sendMessage(appName: String, pkg: String, recipient: String, message: String, phone: String): Boolean {
+            val svc = AlfredAccessibilityService.instance ?: return false
+            return svc.sendMessageInApp(pkg, recipient, message, phone)
+        }
+
+        @JavascriptInterface
+        fun readScreenText(): String {
+            return AlfredAccessibilityService.instance?.readVisibleScreenText() ?: ""
         }
 
         @JavascriptInterface
@@ -484,92 +432,148 @@ class MainActivity : AppCompatActivity() {
                     addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
                 }
                 startActivity(intent)
-            } catch (_: Throwable) {
-            }
+            } catch (_: Exception) {}
         }
 
         @JavascriptInterface
         fun dismissAlarm() {
             try {
-                val intent = Intent(AlarmClock.ACTION_DISMISS_ALARM).apply {
-                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-                }
+                val intent = Intent(AlarmClock.ACTION_DISMISS_ALARM)
+                intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
                 startActivity(intent)
-            } catch (_: Throwable) {
-                try {
-                    val show = Intent(AlarmClock.ACTION_SHOW_ALARMS).apply {
-                        addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-                    }
-                    startActivity(show)
-                } catch (_: Throwable) {
-                }
-            }
+            } catch (_: Exception) {}
         }
 
         @JavascriptInterface
-        fun setReminder(text: String, timeMs: Double) {
+        fun setReminder(text: String, timeMs: Long) {
             try {
-                val triggerAt = timeMs.toLong()
-                if (triggerAt <= System.currentTimeMillis()) return
                 val am = getSystemService(Context.ALARM_SERVICE) as AlarmManager
                 val intent = Intent(this@MainActivity, AlfredReminderReceiver::class.java).apply {
                     putExtra("reminder_text", text)
                 }
+                val reqCode = (timeMs % Int.MAX_VALUE).toInt()
                 val pi = PendingIntent.getBroadcast(
                     this@MainActivity,
-                    (triggerAt and 0x7FFFFFFF).toInt(),
+                    reqCode,
                     intent,
-                    PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
+                    PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
                 )
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
-                    am.setAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, triggerAt, pi)
-                } else {
-                    am.set(AlarmManager.RTC_WAKEUP, triggerAt, pi)
-                }
-            } catch (_: Throwable) {
-            }
+                am.setExactAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, timeMs, pi)
+            } catch (_: Exception) {}
         }
 
         @JavascriptInterface
         fun makeCall(phone: String, name: String) {
             try {
-                val action = if (ContextCompat.checkSelfPermission(this@MainActivity, Manifest.permission.CALL_PHONE) == PackageManager.PERMISSION_GRANTED) {
+                val clean = phone.replace(Regex("[^0-9+]"), "")
+                if (clean.isBlank()) return
+                val action = if (ContextCompat.checkSelfPermission(
+                        this@MainActivity,
+                        Manifest.permission.CALL_PHONE
+                    ) == PackageManager.PERMISSION_GRANTED
+                ) {
                     Intent.ACTION_CALL
                 } else {
                     Intent.ACTION_DIAL
                 }
-                val intent = Intent(action, Uri.parse("tel:$phone")).apply {
-                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-                }
+                val intent = Intent(action, Uri.parse("tel:$clean"))
+                intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
                 startActivity(intent)
-            } catch (_: Throwable) {
+            } catch (_: Exception) {}
+        }
+
+        @JavascriptInterface
+        fun callByName(name: String) {}
+
+        @JavascriptInterface
+        fun callAction(action: String): Boolean {
+            val am = getSystemService(Context.AUDIO_SERVICE) as AudioManager
+            return try {
+                when (action) {
+                    "speaker" -> {
+                        am.isSpeakerphoneOn = true
+                        true
+                    }
+                    "answer", "end" -> {
+                        am.dispatchMediaKeyEvent(KeyEvent(KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_HEADSETHOOK))
+                        am.dispatchMediaKeyEvent(KeyEvent(KeyEvent.ACTION_UP, KeyEvent.KEYCODE_HEADSETHOOK))
+                        true
+                    }
+                    else -> false
+                }
+            } catch (_: Exception) {
+                false
             }
         }
 
         @JavascriptInterface
-        fun setFlashlight(on: Boolean) {
-            if (Build.VERSION.SDK_INT < Build.VERSION_CODES.M) return
+        fun setFlashlight(turnOn: Boolean) {
             try {
                 val cm = getSystemService(Context.CAMERA_SERVICE) as CameraManager
                 val camId = cm.cameraIdList.firstOrNull() ?: return
-                cm.setTorchMode(camId, on)
-            } catch (_: Throwable) {
-            }
+                cm.setTorchMode(camId, turnOn)
+            } catch (_: Exception) {}
+        }
+
+        @JavascriptInterface
+        fun setHotspot(enable: Boolean) {
+            try {
+                val intent = Intent(Settings.ACTION_WIRELESS_SETTINGS)
+                intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                startActivity(intent)
+            } catch (_: Exception) {}
         }
 
         @JavascriptInterface
         fun lockScreen() {
-            AlfredAccessibilityService.instance?.runAction("lock_screen")
+            AlfredAccessibilityService.instance?.lockDevice()
         }
 
         @JavascriptInterface
         fun bringToFront() {
             try {
                 val intent = Intent(this@MainActivity, MainActivity::class.java).apply {
-                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_REORDER_TO_FRONT)
+                    addFlags(Intent.FLAG_ACTIVITY_REORDER_TO_FRONT or Intent.FLAG_ACTIVITY_NEW_TASK)
                 }
                 startActivity(intent)
-            } catch (_: Throwable) {
+            } catch (_: Exception) {}
+        }
+
+        @JavascriptInterface
+        fun getBatteryLevel(): Int {
+            return try {
+                val bm = getSystemService(Context.BATTERY_SERVICE) as BatteryManager
+                bm.getIntProperty(BatteryManager.BATTERY_PROPERTY_CAPACITY)
+            } catch (_: Exception) {
+                -1
+            }
+        }
+
+        @JavascriptInterface
+        fun getNetworkStatus(): String {
+            return try {
+                val cm = getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
+                val net = cm.activeNetwork ?: return "offline"
+                val caps = cm.getNetworkCapabilities(net) ?: return "offline"
+                when {
+                    caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) -> "wifi"
+                    caps.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR) -> "mobile"
+                    else -> "online"
+                }
+            } catch (_: Exception) {
+                "unknown"
+            }
+        }
+
+        @JavascriptInterface
+        fun adjustVolume(direction: String): Boolean {
+            return try {
+                val am = getSystemService(Context.AUDIO_SERVICE) as AudioManager
+                val dir = if (direction == "up") AudioManager.ADJUST_RAISE else AudioManager.ADJUST_LOWER
+                am.adjustStreamVolume(AudioManager.STREAM_MUSIC, dir, AudioManager.FLAG_SHOW_UI)
+                true
+            } catch (_: Exception) {
+                false
             }
         }
     }
