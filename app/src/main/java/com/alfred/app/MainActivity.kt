@@ -28,6 +28,7 @@ import android.view.KeyEvent
 import android.webkit.JavascriptInterface
 import android.webkit.PermissionRequest
 import android.webkit.WebChromeClient
+import android.webkit.WebResourceRequest
 import android.webkit.WebSettings
 import android.webkit.WebView
 import android.webkit.WebViewClient
@@ -48,6 +49,9 @@ class MainActivity : AppCompatActivity() {
     private var wakeLock: PowerManager.WakeLock? = null
     private val audioLock = Any()
     private val mainHandler = Handler(Looper.getMainLooper())
+    private val appHost: String by lazy {
+        try { Uri.parse(APP_URL).host ?: "" } catch (_: Exception) { "" }
+    }
 
     @Volatile
     private var isForeground: Boolean = true
@@ -82,22 +86,21 @@ class MainActivity : AppCompatActivity() {
         settings.cacheMode = WebSettings.LOAD_NO_CACHE
         settings.useWideViewPort = true
         settings.loadWithOverviewMode = true
+        settings.javaScriptCanOpenWindowsAutomatically = true
+        settings.setSupportMultipleWindows(false)
 
-        // पुराना कैश्ड वेब कोड हटाकर हमेशा नया वर्शन लोड करें
         webView.clearCache(true)
 
         webView.webViewClient = object : WebViewClient() {
+            override fun shouldOverrideUrlLoading(view: WebView?, request: WebResourceRequest?): Boolean {
+                val url = request?.url?.toString() ?: return false
+                return handleExternalUrl(url)
+            }
+
+            @Deprecated("Deprecated in Java")
             override fun shouldOverrideUrlLoading(view: WebView?, url: String?): Boolean {
                 if (url.isNullOrBlank()) return false
-                if (url.startsWith("http://") || url.startsWith("https://")) {
-                    return false
-                }
-                return try {
-                    startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url)))
-                    true
-                } catch (_: Exception) {
-                    true
-                }
+                return handleExternalUrl(url)
             }
         }
 
@@ -111,6 +114,52 @@ class MainActivity : AppCompatActivity() {
 
         webView.addJavascriptInterface(AlfredBridge(), "Android")
         webView.loadUrl(APP_URL)
+    }
+
+    private fun handleExternalUrl(url: String): Boolean {
+        if (url.isBlank()) return false
+        return try {
+            if (url.startsWith("intent:")) {
+                val intent = Intent.parseUri(url, Intent.URI_INTENT_SCHEME)
+                intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                val resolved = packageManager.resolveActivity(intent, 0)
+                if (resolved != null) {
+                    startActivity(intent)
+                } else {
+                    val fallback = intent.getStringExtra("browser_fallback_url")
+                    if (!fallback.isNullOrBlank()) {
+                        startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(fallback)).apply {
+                            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                        })
+                    }
+                }
+                return true
+            }
+
+            if (!url.startsWith("http://") && !url.startsWith("https://")) {
+                startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url)).apply {
+                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                })
+                return true
+            }
+
+            val host = Uri.parse(url).host ?: ""
+            val isInternal = host.equals(appHost, ignoreCase = true) ||
+                host.contains("run.app", ignoreCase = true) ||
+                host.contains("ai.studio", ignoreCase = true) ||
+                host.contains("accounts.google.com", ignoreCase = true) ||
+                host.contains("googleapis.com", ignoreCase = true)
+
+            if (!isInternal && host.isNotBlank()) {
+                startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url)).apply {
+                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                })
+                return true
+            }
+            false
+        } catch (_: Exception) {
+            true
+        }
     }
 
     private fun requestNeededPermissions() {
@@ -132,7 +181,6 @@ class MainActivity : AppCompatActivity() {
     override fun onPause() {
         isForeground = false
         super.onPause()
-        // Vivo WebView बैकग्राउंड में JS टाइमर रोकता है — super.onPause() के तुरंत बाद दोबारा चालू रखें
         webView.resumeTimers()
         mainHandler.postDelayed({ webView.resumeTimers() }, 250L)
     }
@@ -202,7 +250,6 @@ class MainActivity : AppCompatActivity() {
     private fun stopPlaybackInternal() {
         synchronized(audioLock) {
             try {
-                mediaPlayer?.setOnPreparedListener(null)
                 mediaPlayer?.setOnCompletionListener(null)
                 mediaPlayer?.setOnErrorListener(null)
                 if (mediaPlayer?.isPlaying == true) {
@@ -229,6 +276,25 @@ class MainActivity : AppCompatActivity() {
                 "window.__alfredOnNativeAudioDone && window.__alfredOnNativeAudioDone();",
                 null
             )
+        }
+    }
+
+    private fun launchByPackageOrUrl(pkg: String, url: String): Boolean {
+        return try {
+            if (pkg.isNotBlank()) {
+                val launch = packageManager.getLaunchIntentForPackage(pkg)
+                if (launch != null) {
+                    launch.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                    startActivity(launch)
+                    return true
+                }
+            }
+            if (url.isNotBlank()) {
+                return handleExternalUrl(url)
+            }
+            false
+        } catch (_: Exception) {
+            false
         }
     }
 
@@ -274,7 +340,6 @@ class MainActivity : AppCompatActivity() {
 
         @JavascriptInterface
         fun playBase64Wav(base64Wav: String): Boolean {
-            // माइक बंद है तो बैकग्राउंड में बिल्कुल नहीं बोलेगा
             if (!speechAllowed || base64Wav.isBlank()) {
                 return false
             }
@@ -295,12 +360,10 @@ class MainActivity : AppCompatActivity() {
                     .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
                     .build()
                 mp.setAudioAttributes(attrs)
-                mp.setWakeMode(this@MainActivity, PowerManager.PARTIAL_WAKE_LOCK)
-                mp.setVolume(1.0f, 1.0f)
-
-                // absolutePath + JavaBridge बैकग्राउंड थ्रेड पर सीधा prepare() — Vivo पर कभी चुप नहीं होगा
+                mp.setWakeMode(applicationContext, PowerManager.PARTIAL_WAKE_LOCK)
                 mp.setDataSource(tempFile.absolutePath)
                 mp.prepare()
+                mp.setVolume(1.0f, 1.0f)
 
                 if (!speechAllowed) {
                     mp.release()
@@ -333,51 +396,87 @@ class MainActivity : AppCompatActivity() {
             }
         }
 
+        // Exact 3-arg bridge for openApp
         @JavascriptInterface
         fun openApp(appName: String, url: String, pkg: String) {
-            try {
-                if (pkg.isNotBlank()) {
-                    val launch = packageManager.getLaunchIntentForPackage(pkg)
-                    if (launch != null) {
-                        launch.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-                        startActivity(launch)
-                        return
-                    }
-                }
-                if (url.isNotBlank()) {
-                    val intent = Intent(Intent.ACTION_VIEW, Uri.parse(url))
-                    intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-                    startActivity(intent)
-                }
-            } catch (_: Exception) {}
+            if (url.startsWith("intent:")) {
+                handleExternalUrl(url)
+                return
+            }
+            if (pkg.isNotBlank()) {
+                if (launchByPackageOrUrl(pkg, "")) return
+            }
+            if (url.isNotBlank()) {
+                handleExternalUrl(url)
+            }
         }
 
+        // Exact 6-arg bridge matching appLauncher.ts!
         @JavascriptInterface
-        fun openAppSmart(appName: String, pkg: String, deepLink: String, webUrl: String, query: String) {
-            try {
-                if (deepLink.isNotBlank()) {
-                    try {
-                        val dlIntent = Intent(Intent.ACTION_VIEW, Uri.parse(deepLink))
-                        if (pkg.isNotBlank()) dlIntent.setPackage(pkg)
-                        dlIntent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-                        startActivity(dlIntent)
+        fun openAppSmart(
+            appName: String,
+            webUrl: String,
+            pkgsCsv: String,
+            query: String,
+            playStoreUrl: String,
+            intentUri: String
+        ) {
+            val pkgs = pkgsCsv.split(",").map { it.trim() }.filter { it.isNotBlank() }
+
+            // 1. Try native intent: URI first (Gallery, Settings, Camera, etc.)
+            if (intentUri.isNotBlank()) {
+                try {
+                    val intent = Intent.parseUri(intentUri, Intent.URI_INTENT_SCHEME)
+                    intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                    if (packageManager.resolveActivity(intent, 0) != null) {
+                        startActivity(intent)
                         return
+                    }
+                } catch (_: Exception) {}
+            }
+
+            // 2. If user asked to search inside the app, open search URL directly inside the installed app
+            if (query.isNotBlank() && webUrl.isNotBlank()) {
+                for (p in pkgs) {
+                    try {
+                        val searchIntent = Intent(Intent.ACTION_VIEW, Uri.parse(webUrl)).apply {
+                            setPackage(p)
+                            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                        }
+                        if (packageManager.resolveActivity(searchIntent, 0) != null) {
+                            startActivity(searchIntent)
+                            return
+                        }
                     } catch (_: Exception) {}
                 }
-                if (pkg.isNotBlank()) {
-                    val launch = packageManager.getLaunchIntentForPackage(pkg)
+                handleExternalUrl(webUrl)
+                return
+            }
+
+            // 3. Otherwise launch the installed original app directly
+            for (p in pkgs) {
+                try {
+                    val launch = packageManager.getLaunchIntentForPackage(p)
                     if (launch != null) {
                         launch.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
                         startActivity(launch)
                         return
                     }
-                }
-                if (webUrl.isNotBlank()) {
-                    val viewIntent = Intent(Intent.ACTION_VIEW, Uri.parse(webUrl))
-                    viewIntent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-                    startActivity(viewIntent)
-                }
-            } catch (_: Exception) {}
+                } catch (_: Exception) {}
+            }
+
+            // 4. Not installed -> open Play Store link (or fallback web URL)
+            if (playStoreUrl.isNotBlank()) {
+                try {
+                    startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(playStoreUrl)).apply {
+                        addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                    })
+                    return
+                } catch (_: Exception) {}
+            }
+            if (webUrl.isNotBlank()) {
+                handleExternalUrl(webUrl)
+            }
         }
 
         @JavascriptInterface
@@ -398,9 +497,9 @@ class MainActivity : AppCompatActivity() {
         @JavascriptInterface
         fun openAccessibilitySettings() {
             try {
-                val intent = Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS)
-                intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-                startActivity(intent)
+                startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS).apply {
+                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                })
             } catch (_: Exception) {}
         }
 
@@ -410,8 +509,9 @@ class MainActivity : AppCompatActivity() {
             return svc.performCommand(action)
         }
 
+        // Exact 4-arg bridge matching appLauncher.ts!
         @JavascriptInterface
-        fun sendMessage(appName: String, pkg: String, recipient: String, message: String, phone: String): Boolean {
+        fun sendMessage(pkg: String, recipient: String, message: String, phone: String): Boolean {
             val svc = AlfredAccessibilityService.instance ?: return false
             return svc.sendMessageInApp(pkg, recipient, message, phone)
         }
@@ -424,23 +524,22 @@ class MainActivity : AppCompatActivity() {
         @JavascriptInterface
         fun setAlarm(hour: Int, minute: Int, label: String) {
             try {
-                val intent = Intent(AlarmClock.ACTION_SET_ALARM).apply {
+                startActivity(Intent(AlarmClock.ACTION_SET_ALARM).apply {
                     putExtra(AlarmClock.EXTRA_HOUR, hour)
                     putExtra(AlarmClock.EXTRA_MINUTES, minute)
                     putExtra(AlarmClock.EXTRA_MESSAGE, label.ifBlank { "ALFRED Alarm" })
                     putExtra(AlarmClock.EXTRA_SKIP_UI, true)
                     addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-                }
-                startActivity(intent)
+                })
             } catch (_: Exception) {}
         }
 
         @JavascriptInterface
         fun dismissAlarm() {
             try {
-                val intent = Intent(AlarmClock.ACTION_DISMISS_ALARM)
-                intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-                startActivity(intent)
+                startActivity(Intent(AlarmClock.ACTION_DISMISS_ALARM).apply {
+                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                })
             } catch (_: Exception) {}
         }
 
@@ -476,9 +575,9 @@ class MainActivity : AppCompatActivity() {
                 } else {
                     Intent.ACTION_DIAL
                 }
-                val intent = Intent(action, Uri.parse("tel:$clean"))
-                intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-                startActivity(intent)
+                startActivity(Intent(action, Uri.parse("tel:$clean")).apply {
+                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                })
             } catch (_: Exception) {}
         }
 
@@ -518,9 +617,9 @@ class MainActivity : AppCompatActivity() {
         @JavascriptInterface
         fun setHotspot(enable: Boolean) {
             try {
-                val intent = Intent(Settings.ACTION_WIRELESS_SETTINGS)
-                intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-                startActivity(intent)
+                startActivity(Intent(Settings.ACTION_WIRELESS_SETTINGS).apply {
+                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                })
             } catch (_: Exception) {}
         }
 
@@ -532,10 +631,9 @@ class MainActivity : AppCompatActivity() {
         @JavascriptInterface
         fun bringToFront() {
             try {
-                val intent = Intent(this@MainActivity, MainActivity::class.java).apply {
+                startActivity(Intent(this@MainActivity, MainActivity::class.java).apply {
                     addFlags(Intent.FLAG_ACTIVITY_REORDER_TO_FRONT or Intent.FLAG_ACTIVITY_NEW_TASK)
-                }
-                startActivity(intent)
+                })
             } catch (_: Exception) {}
         }
 
