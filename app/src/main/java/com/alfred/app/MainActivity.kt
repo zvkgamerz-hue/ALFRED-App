@@ -26,6 +26,7 @@ import android.provider.AlarmClock
 import android.provider.Settings
 import android.util.Base64
 import android.view.KeyEvent
+import android.webkit.CookieManager
 import android.webkit.JavascriptInterface
 import android.webkit.PermissionRequest
 import android.webkit.WebChromeClient
@@ -49,9 +50,6 @@ class MainActivity : AppCompatActivity() {
     private val audioLock = Any()
     private val playbackToken = AtomicInteger(0)
     private val mainHandler = Handler(Looper.getMainLooper())
-    private val appHost: String by lazy {
-        try { Uri.parse(APP_URL).host ?: "" } catch (_: Exception) { "" }
-    }
 
     @Volatile
     private var isForeground: Boolean = true
@@ -89,18 +87,23 @@ class MainActivity : AppCompatActivity() {
         settings.javaScriptCanOpenWindowsAutomatically = true
         settings.setSupportMultipleWindows(false)
 
+        val cookieManager = CookieManager.getInstance()
+        cookieManager.setAcceptCookie(true)
+        cookieManager.setAcceptThirdPartyCookies(webView, true)
+
         webView.clearCache(true)
 
         webView.webViewClient = object : WebViewClient() {
             override fun shouldOverrideUrlLoading(view: WebView?, request: WebResourceRequest?): Boolean {
                 val url = request?.url?.toString() ?: return false
-                return handleExternalUrl(url)
+                val userTapped = request.hasGesture()
+                return handleExternalUrl(url, userTapped)
             }
 
             @Deprecated("Deprecated in Java")
             override fun shouldOverrideUrlLoading(view: WebView?, url: String?): Boolean {
                 if (url.isNullOrBlank()) return false
-                return handleExternalUrl(url)
+                return handleExternalUrl(url, false)
             }
         }
 
@@ -116,7 +119,7 @@ class MainActivity : AppCompatActivity() {
         webView.loadUrl(APP_URL)
     }
 
-    private fun handleExternalUrl(url: String): Boolean {
+    private fun handleExternalUrl(url: String, userTapped: Boolean = true): Boolean {
         if (url.isBlank()) return false
         return try {
             if (url.startsWith("intent:")) {
@@ -142,14 +145,20 @@ class MainActivity : AppCompatActivity() {
                 return true
             }
 
-            val host = Uri.parse(url).host ?: ""
-            val isInternal = host.equals(appHost, ignoreCase = true) ||
-                host.contains("run.app", ignoreCase = true) ||
-                host.contains("ai.studio", ignoreCase = true) ||
-                host.contains("accounts.google.com", ignoreCase = true) ||
-                host.contains("googleapis.com", ignoreCase = true)
+            // ऑटो-रीडायरेक्ट और Google AI Studio की लोडिंग हमेशा ALFRED ऐप के अंदर ही रहेगी!
+            if (!userTapped) {
+                return false
+            }
 
-            if (!isInternal && host.isNotBlank()) {
+            val host = (Uri.parse(url).host ?: "").lowercase()
+            val externalHosts = listOf(
+                "youtube.com", "youtu.be", "instagram.com", "wa.me",
+                "api.whatsapp.com", "whatsapp.com", "facebook.com", "fb.com",
+                "t.me", "telegram.me", "telegram.org", "play.google.com",
+                "snapchat.com", "messenger.com", "x.com", "twitter.com",
+                "spotify.com", "maps.google.com", "amazon.in", "flipkart.com", "meesho.com"
+            )
+            if (externalHosts.any { host == it || host.endsWith(".$it") }) {
                 startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url)).apply {
                     addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
                 })
@@ -157,7 +166,7 @@ class MainActivity : AppCompatActivity() {
             }
             false
         } catch (_: Exception) {
-            true
+            false
         }
     }
 
@@ -318,7 +327,6 @@ class MainActivity : AppCompatActivity() {
             stopPlaybackInternal()
         }
 
-        // Direct AudioTrack PCM playback — zero temp files, zero MediaPlayer hangs on Vivo!
         @JavascriptInterface
         fun playBase64Wav(base64Wav: String): Boolean {
             if (!speechAllowed || base64Wav.isBlank()) {
@@ -412,7 +420,7 @@ class MainActivity : AppCompatActivity() {
         @JavascriptInterface
         fun openApp(appName: String, url: String, pkg: String) {
             if (url.startsWith("intent:")) {
-                handleExternalUrl(url)
+                handleExternalUrl(url, true)
                 return
             }
             if (pkg.isNotBlank()) {
@@ -426,7 +434,7 @@ class MainActivity : AppCompatActivity() {
                 } catch (_: Exception) {}
             }
             if (url.isNotBlank()) {
-                handleExternalUrl(url)
+                handleExternalUrl(url, true)
             }
         }
 
@@ -465,7 +473,7 @@ class MainActivity : AppCompatActivity() {
                         }
                     } catch (_: Exception) {}
                 }
-                handleExternalUrl(webUrl)
+                handleExternalUrl(webUrl, true)
                 return
             }
 
@@ -489,7 +497,7 @@ class MainActivity : AppCompatActivity() {
                 } catch (_: Exception) {}
             }
             if (webUrl.isNotBlank()) {
-                handleExternalUrl(webUrl)
+                handleExternalUrl(webUrl, true)
             }
         }
 
