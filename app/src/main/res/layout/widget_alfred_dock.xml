@@ -11,12 +11,16 @@
     android:paddingTop="6dp"
     android:paddingBottom="6dp">
 
-    <ImageView
+    <TextView
         android:layout_width="34dp"
         android:layout_height="34dp"
         android:layout_marginEnd="8dp"
-        android:contentDescription="ALFRED"
-        android:src="@mipmap/ic_launcher" />
+        android:background="@drawable/widget_badge_cyan"
+        android:gravity="center"
+        android:text="A"
+        android:textColor="#67E8F9"
+        android:textSize="16sp"
+        android:textStyle="bold" />
 
     <TextView
         android:id="@+id/btn_dock_voice"
