@@ -1,0 +1,60 @@
+<?xml version="1.0" encoding="utf-8"?>
+<LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
+    android:id="@+id/dock_root"
+    android:layout_width="match_parent"
+    android:layout_height="match_parent"
+    android:background="@drawable/widget_bg"
+    android:gravity="center_vertical"
+    android:orientation="horizontal"
+    android:paddingStart="10dp"
+    android:paddingEnd="10dp"
+    android:paddingTop="6dp"
+    android:paddingBottom="6dp">
+
+    <ImageView
+        android:layout_width="34dp"
+        android:layout_height="34dp"
+        android:layout_marginEnd="8dp"
+        android:contentDescription="ALFRED"
+        android:src="@mipmap/ic_launcher" />
+
+    <TextView
+        android:id="@+id/btn_dock_voice"
+        android:layout_width="0dp"
+        android:layout_height="38dp"
+        android:layout_marginEnd="4dp"
+        android:layout_weight="1"
+        android:background="@drawable/widget_btn_cyan"
+        android:gravity="center"
+        android:text="VOICE"
+        android:textColor="#E0F2FE"
+        android:textSize="11sp"
+        android:textStyle="bold" />
+
+    <TextView
+        android:id="@+id/btn_dock_core"
+        android:layout_width="0dp"
+        android:layout_height="38dp"
+        android:layout_marginStart="2dp"
+        android:layout_marginEnd="2dp"
+        android:layout_weight="1"
+        android:background="@drawable/widget_btn_cyan"
+        android:gravity="center"
+        android:text="CORE"
+        android:textColor="#E0F2FE"
+        android:textSize="11sp"
+        android:textStyle="bold" />
+
+    <TextView
+        android:id="@+id/btn_dock_villain"
+        android:layout_width="0dp"
+        android:layout_height="38dp"
+        android:layout_marginStart="4dp"
+        android:layout_weight="1"
+        android:background="@drawable/widget_btn_crimson"
+        android:gravity="center"
+        android:text="VILLAIN"
+        android:textColor="#FFE4E6"
+        android:textSize="11sp"
+        android:textStyle="bold" />
+</LinearLayout>
