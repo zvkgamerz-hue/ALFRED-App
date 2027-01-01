@@ -131,7 +131,8 @@ class MainActivity : AppCompatActivity() {
         }
 
         webView.addJavascriptInterface(AlfredBridge(), "Android")
-        webView.loadUrl(APP_URL)
+        val widgetUrl = intent?.getStringExtra("widget_target_url")
+webView.loadUrl(if (!widgetUrl.isNullOrBlank()) widgetUrl else START_URL)
     }
 
     private fun handleExternalUrl(url: String, hasGesture: Boolean): Boolean {
@@ -725,6 +726,14 @@ class MainActivity : AppCompatActivity() {
             } catch (_: Exception) {
                 false
             }
+        }
+    }
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        val widgetUrl = intent.getStringExtra("widget_target_url")
+        if (!widgetUrl.isNullOrBlank()) {
+            webView.loadUrl(widgetUrl)
         }
     }
 }
