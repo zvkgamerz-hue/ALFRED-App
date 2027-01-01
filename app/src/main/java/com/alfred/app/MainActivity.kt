@@ -323,6 +323,13 @@ webView.loadUrl(if (!widgetUrl.isNullOrBlank()) widgetUrl else APP_URL)
     }
 
     inner class AlfredBridge {
+        @JavascriptInterface
+        fun setWallpaperPersona(persona: String) {
+            try {
+                val prefs = getSharedPreferences("alfred_wallpaper", android.content.Context.MODE_PRIVATE)
+                prefs.edit().putString("persona", persona).apply()
+            } catch (_: Exception) {}
+        }
 
         @JavascriptInterface
         fun isAppInForeground(): Boolean = isForeground
