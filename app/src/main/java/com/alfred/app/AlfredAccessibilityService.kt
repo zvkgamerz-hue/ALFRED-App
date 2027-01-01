@@ -13,7 +13,6 @@ import android.os.Looper
 import android.view.accessibility.AccessibilityEvent
 import android.view.accessibility.AccessibilityNodeInfo
 import java.net.URLEncoder
-import kotlin.math.abs
 
 class AlfredAccessibilityService : AccessibilityService() {
 
@@ -62,63 +61,237 @@ class AlfredAccessibilityService : AccessibilityService() {
 
     private fun collectTextNodes(node: AccessibilityNodeInfo?, out: MutableList<String>, depth: Int) {
         if (node == null || depth > 20 || out.size >= 80) return
-        if (node.isVisibleToUser) {
-            val txt = node.text?.toString()?.trim()
-            if (!txt.isNullOrBlank()) {
-                out.add(txt)
-            }
+        if (!node.isVisibleToUser) return
+        val txt = node.text?.toString()?.trim()
+        if (!txt.isNullOrBlank()) {
+            out.add(txt)
         }
         for (i in 0 until node.childCount) {
             collectTextNodes(node.getChild(i), out, depth + 1)
         }
     }
 
-    fun performCommand(action: String): Boolean {
+    fun performCommand(action: String, extra: String = ""): Boolean {
         val act = action.lowercase().trim()
         return when (act) {
             "go_back", "back" -> performGlobalAction(GLOBAL_ACTION_BACK)
             "next_video", "scroll_down" -> swipeVertical(0.78f, 0.22f)
             "scroll_up" -> swipeVertical(0.28f, 0.80f)
-            "like" -> clickBestVisibleMatching(
-                keywords = listOf("like", "लाइक", "thumb up", "heart"),
-                rejectKeywords = listOf("liked", "unlike", "likes", "dislike", "comment"),
-                targetYFrac = 0.56f,
-                targetXFrac = 0.90f
-            ) || doubleTapCenter()
-            "follow" -> clickBestVisibleMatching(
-                keywords = listOf("follow", "फॉलो"),
-                rejectKeywords = listOf("following", "followers", "follows you", "unfollow", "फ़ॉलोइंग", "फ़ॉलोअर्स", "फ़ॉलो कर रहे"),
-                targetYFrac = 0.78f,
-                targetXFrac = 0.45f
+            "like" -> likeActiveContent()
+            "follow" -> followActiveAccount()
+            "subscribe" -> clickVisibleMatching(
+                includeKeywords = listOf("subscribe", "सब्सक्राइब"),
+                rejectKeywords = listOf("subscribed", "unsubscribe", "subscribers", "सब्सक्राइब्ड", "सदस्य"),
+                exactFirst = true
             )
-            "subscribe" -> clickBestVisibleMatching(
-                keywords = listOf("subscribe", "सब्सक्राइब"),
-                rejectKeywords = listOf("subscribed", "unsubscribe", "subscribers", "सब्सक्राइब्ड"),
-                targetYFrac = 0.72f,
-                targetXFrac = 0.50f
-            )
-            "play_video", "pause_video" -> clickBestVisibleMatching(
-                keywords = listOf("play", "pause", "चलाएं", "रोकें"),
-                rejectKeywords = listOf("playlist", "replay", "autoplay"),
-                targetYFrac = 0.50f,
-                targetXFrac = 0.50f
+            "play_video", "pause_video" -> clickVisibleMatching(
+                includeKeywords = listOf("play", "pause", "चलाएं", "रोकें"),
+                rejectKeywords = listOf("playlist", "google play", "play store")
             ) || tapCenter()
             "seek_forward" -> doubleTapAt(0.78f, 0.45f)
             "seek_backward" -> doubleTapAt(0.22f, 0.45f)
-            "fullscreen" -> clickBestVisibleMatching(
-                keywords = listOf("full screen", "fullscreen", "enter fullscreen", "फुल स्क्रीन"),
-                rejectKeywords = listOf("exit"),
-                targetYFrac = 0.40f,
-                targetXFrac = 0.85f
+            "fullscreen" -> clickVisibleMatching(
+                includeKeywords = listOf("full screen", "fullscreen", "enter fullscreen", "फुल स्क्रीन"),
+                rejectKeywords = listOf("exit")
             )
-            "install_app" -> clickBestVisibleMatching(
-                keywords = listOf("install", "इंस्टॉल", "download", "get"),
-                rejectKeywords = listOf("installed", "uninstall"),
-                targetYFrac = 0.35f,
-                targetXFrac = 0.50f
+            "install_app" -> clickVisibleMatching(
+                includeKeywords = listOf("install", "इंस्टॉल", "download", "get"),
+                rejectKeywords = listOf("uninstall", "installed", "अनइंस्टॉल")
             )
+            "take_photo", "capture_photo", "click_photo", "shutter" -> takeCameraPhoto()
+            "tap_text" -> tapTextOnScreen(extra)
             else -> false
         }
+    }
+
+    private fun screenWidth(): Int = resources.displayMetrics.widthPixels.coerceAtLeast(1)
+    private fun screenHeight(): Int = resources.displayMetrics.heightPixels.coerceAtLeast(1)
+
+    private fun isNodeOnScreen(node: AccessibilityNodeInfo): Boolean {
+        if (!node.isVisibleToUser) return false
+        val rect = Rect()
+        node.getBoundsInScreen(rect)
+        if (rect.isEmpty || rect.width() < 8 || rect.height() < 8) return false
+        val sw = screenWidth()
+        val sh = screenHeight()
+        val cx = rect.centerX()
+        val cy = rect.centerY()
+        if (cx !in 0..sw || cy !in 0..sh) return false
+        if (rect.width() > (sw * 0.96f).toInt() && rect.height() > (sh * 0.85f).toInt()) return false
+        return true
+    }
+
+    private fun labelOf(node: AccessibilityNodeInfo): String {
+        val t = node.text?.toString()?.trim().orEmpty()
+        val d = node.contentDescription?.toString()?.trim().orEmpty()
+        return "$t $d".trim().lowercase()
+    }
+
+    private fun clickNodeOrTap(node: AccessibilityNodeInfo): Boolean {
+        var cur: AccessibilityNodeInfo? = node
+        var hops = 0
+        while (cur != null && hops < 5) {
+            if (cur.isClickable && cur.isEnabled) {
+                if (cur.performAction(AccessibilityNodeInfo.ACTION_CLICK)) return true
+            }
+            cur = cur.parent
+            hops++
+        }
+        val rect = Rect()
+        node.getBoundsInScreen(rect)
+        if (!rect.isEmpty) {
+            return tapPoint(rect.centerX().toFloat(), rect.centerY().toFloat())
+        }
+        return false
+    }
+
+    private fun followActiveAccount(): Boolean {
+        val reject = listOf(
+            "following", "followers", "follower", "followed", "unfollow",
+            "फ़ॉलोइंग", "फॉलोइंग", "फॉलोअर", "फ़ॉलोअर", "अन्फॉलो"
+        )
+        return clickVisibleMatching(
+            includeKeywords = listOf("follow", "फॉलो", "फ़ॉलो"),
+            rejectKeywords = reject,
+            exactFirst = true
+        )
+    }
+
+    private fun likeActiveContent(): Boolean {
+        val reject = listOf("liked", "likes", "dislike", "unlike", "comment", "share", "कमेंट", "शेयर")
+        val clicked = clickVisibleMatching(
+            includeKeywords = listOf("like", "लाइक", "thumb up", "heart"),
+            rejectKeywords = reject,
+            exactFirst = false
+        )
+        return clicked || doubleTapCenter()
+    }
+
+    private fun tapTextOnScreen(extra: String): Boolean {
+        val keywords = extra.split("|").map { it.trim().lowercase() }.filter { it.isNotBlank() }
+        if (keywords.isEmpty()) return false
+        return clickVisibleMatching(includeKeywords = keywords, rejectKeywords = emptyList(), exactFirst = true)
+    }
+
+    private fun clickVisibleMatching(
+        includeKeywords: List<String>,
+        rejectKeywords: List<String>,
+        exactFirst: Boolean = false
+    ): Boolean {
+        val root = rootInActiveWindow ?: return false
+        val candidates = mutableListOf<AccessibilityNodeInfo>()
+        collectVisibleNodes(root, candidates, 0)
+
+        val lowerInclude = includeKeywords.map { it.lowercase().trim() }.filter { it.isNotEmpty() }
+        val lowerReject = rejectKeywords.map { it.lowercase().trim() }.filter { it.isNotEmpty() }
+
+        if (exactFirst) {
+            for (node in candidates) {
+                val txt = node.text?.toString()?.trim()?.lowercase().orEmpty()
+                val desc = node.contentDescription?.toString()?.trim()?.lowercase().orEmpty()
+                if (lowerReject.any { txt.contains(it) || desc.contains(it) }) continue
+                if (lowerInclude.any { txt == it || desc == it }) {
+                    if (clickNodeOrTap(node)) return true
+                }
+            }
+        }
+
+        for (node in candidates) {
+            val lbl = labelOf(node)
+            if (lbl.isEmpty()) continue
+            if (lowerReject.any { lbl.contains(it) }) continue
+            if (lowerInclude.any { lbl.contains(it) }) {
+                if (clickNodeOrTap(node)) return true
+            }
+        }
+        return false
+    }
+
+    private fun collectVisibleNodes(
+        node: AccessibilityNodeInfo?,
+        out: MutableList<AccessibilityNodeInfo>,
+        depth: Int
+    ) {
+        if (node == null || depth > 25 || out.size >= 400) return
+        if (isNodeOnScreen(node)) {
+            out.add(node)
+        }
+        for (i in 0 until node.childCount) {
+            collectVisibleNodes(node.getChild(i), out, depth + 1)
+        }
+    }
+
+    private fun takeCameraPhoto(): Boolean {
+        if (tryClickCameraShutterNow()) return true
+        handler.postDelayed({ tryClickCameraShutterNow() }, 700)
+        handler.postDelayed({ tryClickCameraShutterNow() }, 1400)
+        return true
+    }
+
+    private fun tryClickCameraShutterNow(): Boolean {
+        val root = rootInActiveWindow ?: return false
+        val pkg = root.packageName?.toString()?.lowercase().orEmpty()
+        val sw = screenWidth()
+        val sh = screenHeight()
+
+        val nodes = mutableListOf<AccessibilityNodeInfo>()
+        collectVisibleNodes(root, nodes, 0)
+
+        val idKeywords = listOf(
+            "shutter_button", "camera_shutter", "normal_capture", "btn_take",
+            "take_photo", "photo_button", "camera_button", "capture_button",
+            "shutter", "capture"
+        )
+        val labelKeywords = listOf(
+            "shutter", "take photo", "take picture", "capture", "click photo",
+            "camera button", "snap", "photo", "फ़ोटो", "फोटो", "तस्वीर", "शटर"
+        )
+        val reject = listOf(
+            "gallery", "thumbnail", "preview", "switch", "flip", "front", "rear",
+            "flash", "timer", "settings", "video", "mode", "filter", "zoom",
+            "beauty", "portrait", "night", "pro", "panorama", "slow", "hdr",
+            "lens", "more", "ratio", "sticker", "effect", "retouch", "cancel", "close"
+        )
+
+        var bestNode: AccessibilityNodeInfo? = null
+        var bestScore = -1
+
+        for (node in nodes) {
+            val rect = Rect()
+            node.getBoundsInScreen(rect)
+            if (rect.centerY() < (sh * 0.55f).toInt()) continue
+
+            val resId = node.viewIdResourceName?.lowercase().orEmpty()
+            val lbl = labelOf(node)
+            val combined = "$resId $lbl"
+
+            if (reject.any { combined.contains(it) }) continue
+
+            val idMatch = idKeywords.any { resId.contains(it) }
+            val lblMatch = labelKeywords.any { lbl == it || lbl.contains(it) }
+            if (!idMatch && !lblMatch) continue
+
+            var score = 0
+            if (idMatch) score += 50
+            if (lblMatch) score += 30
+            if (node.isClickable) score += 20
+            val distFromCenter = kotlin.math.abs(rect.centerX() - sw / 2)
+            if (distFromCenter < sw / 5) score += 25
+
+            if (score > bestScore) {
+                bestScore = score
+                bestNode = node
+            }
+        }
+
+        if (bestNode != null && clickNodeOrTap(bestNode)) {
+            return true
+        }
+
+        if (pkg.contains("camera") || pkg.contains("cam") || pkg.contains("photo")) {
+            return tapAt(0.5f, 0.84f)
+        }
+        return false
     }
 
     fun sendMessageInApp(pkg: String, recipient: String, message: String, phone: String): Boolean {
@@ -127,7 +300,6 @@ class AlfredAccessibilityService : AccessibilityService() {
         val cleanMsg = message.trim()
         val cleanName = recipient.trim()
 
-        // 1) Direct WhatsApp / WA Business chat when phone number is saved (ZERO searching!)
         if (cleanPhone.isNotBlank() && (targetPkg == "com.whatsapp" || targetPkg == "com.whatsapp.w4b")) {
             return try {
                 val encoded = URLEncoder.encode(cleanMsg, "UTF-8")
@@ -137,352 +309,164 @@ class AlfredAccessibilityService : AccessibilityService() {
                     addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
                 }
                 startActivity(intent)
-                handler.postDelayed({ clickSendButton(targetPkg) }, 1200L)
-                handler.postDelayed({ clickSendButton(targetPkg) }, 2100L)
+                handler.postDelayed({ clickSendButton() }, 1600)
+                handler.postDelayed({ clickSendButton() }, 2600)
                 true
             } catch (_: Exception) {
                 false
             }
         }
 
-        // 2) Try clicking the visible chat directly if WhatsApp is already open on screen (no search!)
-        return try {
-            val isWa = targetPkg == "com.whatsapp" || targetPkg == "com.whatsapp.w4b"
-            val currentRoot = rootInActiveWindow
-            val alreadyInTarget = currentRoot?.packageName?.toString() == targetPkg
-
-            if (!alreadyInTarget) {
-                val launch = packageManager.getLaunchIntentForPackage(targetPkg) ?: return false
-                launch.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-                startActivity(launch)
+        val launchIntent = packageManager.getLaunchIntentForPackage(targetPkg)
+        if (launchIntent != null) {
+            launchIntent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            try {
+                startActivity(launchIntent)
+            } catch (_: Exception) {
+                return false
             }
+        } else {
+            return false
+        }
 
-            val startDelay = if (alreadyInTarget) 180L else 1200L
+        if (cleanName.isBlank()) return true
+
+        handler.postDelayed({
+            clickVisibleMatching(
+                includeKeywords = listOf("search", "खोजें", "ask meta ai or search"),
+                rejectKeywords = emptyList()
+            )
             handler.postDelayed({
-                val root = rootInActiveWindow ?: return@postDelayed
-
-                // First: if chat input box is ALREADY open for this recipient (or no name given), send right away!
-                val existingChatInput = findMessageInputNode(root, targetPkg)
-                if (existingChatInput != null && (cleanName.isBlank() || hasVisibleHeaderMatch(root, cleanName))) {
-                    typeAndSend(existingChatInput, cleanMsg, targetPkg)
-                    return@postDelayed
+                val typed = setTextInFirstEditable(cleanName)
+                if (!typed) {
+                    clickVisibleMatching(listOf("search", "खोजें"), emptyList())
+                    handler.postDelayed({ setTextInFirstEditable(cleanName) }, 500)
                 }
-
-                // Second: if contact row is already visible on the Chats list, tap it directly WITHOUT searching!
-                if (cleanName.isNotBlank() && clickContactResultRow(root, cleanName, 0)) {
-                    handler.postDelayed({
-                        val chatRoot = rootInActiveWindow ?: return@postDelayed
-                        val msgInput = findMessageInputNode(chatRoot, targetPkg)
-                        if (msgInput != null) {
-                            typeAndSend(msgInput, cleanMsg, targetPkg)
-                        }
-                    }, 850L)
-                    return@postDelayed
-                }
-
-                // Third: only if contact is NOT visible on screen, search -> skip EditText -> tap row BELOW search bar -> Send!
-                if (isWa) {
-                    clickSearchButton(root, targetPkg)
-                } else {
-                    clickBestVisibleMatching(listOf("search", "खोजें", "new chat", "message"), emptyList(), 0.12f, 0.80f)
-                }
-
                 handler.postDelayed({
-                    val searchRoot = rootInActiveWindow ?: return@postDelayed
-                    val searchInput = findTopEditableNode(searchRoot)
-                    if (searchInput != null && cleanName.isNotBlank()) {
-                        val searchBounds = Rect()
-                        searchInput.getBoundsInScreen(searchBounds)
-                        val searchBottom = if (searchBounds.bottom > 0) searchBounds.bottom else (resources.displayMetrics.heightPixels * 0.18f).toInt()
-                        setNodeText(searchInput, cleanName)
-
+                    clickContactResultBelowSearch(cleanName)
+                    if (cleanMsg.isNotBlank()) {
                         handler.postDelayed({
-                            val resRoot = rootInActiveWindow ?: return@postDelayed
-                            val openedChat = clickContactResultRow(resRoot, cleanName, searchBottom)
-                            if (openedChat) {
-                                handler.postDelayed({
-                                    val chatRoot = rootInActiveWindow ?: return@postDelayed
-                                    val msgInput = findMessageInputNode(chatRoot, targetPkg)
-                                    if (msgInput != null && cleanMsg.isNotBlank()) {
-                                        typeAndSend(msgInput, cleanMsg, targetPkg)
-                                    }
-                                }, 850L)
+                            if (setTextInMessageBox(cleanMsg)) {
+                                handler.postDelayed({ clickSendButton() }, 650)
+                                handler.postDelayed({ clickSendButton() }, 1400)
                             }
-                        }, 900L)
+                        }, 1100)
                     }
-                }, 650L)
-            }, startDelay)
-            true
-        } catch (_: Exception) {
-            false
-        }
+                }, 1200)
+            }, 650)
+        }, 1200)
+
+        return true
     }
 
-    private fun typeAndSend(msgInput: AccessibilityNodeInfo, cleanMsg: String, targetPkg: String) {
-        if (cleanMsg.isBlank()) return
-        setNodeText(msgInput, cleanMsg)
-        handler.postDelayed({ clickSendButton(targetPkg) }, 450L)
-        handler.postDelayed({ clickSendButton(targetPkg) }, 1100L)
-    }
-
-    private fun clickSearchButton(root: AccessibilityNodeInfo, targetPkg: String): Boolean {
-        val idCandidates = listOf("$targetPkg:id/menuitem_search", "$targetPkg:id/search_src_text", "$targetPkg:id/fab")
-        for (id in idCandidates) {
-            try {
-                val found = root.findAccessibilityNodeInfosByViewId(id)
-                for (n in found) {
-                    if (n != null && n.isVisibleToUser && performNodeClick(n)) {
-                        return true
-                    }
-                }
-            } catch (_: Exception) {}
-        }
-        return clickBestVisibleMatching(listOf("search", "खोजें", "new chat"), listOf("meta ai"), 0.12f, 0.80f)
-    }
-
-    private fun clickSendButton(targetPkg: String): Boolean {
+    private fun clickContactResultBelowSearch(contactName: String): Boolean {
         val root = rootInActiveWindow ?: return false
-        val idCandidates = listOf("$targetPkg:id/send", "com.whatsapp:id/send", "com.whatsapp.w4b:id/send")
-        for (id in idCandidates) {
-            try {
-                val found = root.findAccessibilityNodeInfosByViewId(id)
-                for (n in found) {
-                    if (n != null && n.isVisibleToUser && performNodeClick(n)) {
-                        return true
-                    }
+        val nodes = mutableListOf<AccessibilityNodeInfo>()
+        collectVisibleNodes(root, nodes, 0)
+
+        var searchBottom = (screenHeight() * 0.14f).toInt()
+        for (n in nodes) {
+            if (n.className?.toString()?.contains("EditText", ignoreCase = true) == true) {
+                val r = Rect()
+                n.getBoundsInScreen(r)
+                if (r.top < screenHeight() / 3 && r.bottom > searchBottom) {
+                    searchBottom = r.bottom
                 }
-            } catch (_: Exception) {}
+            }
         }
-        return clickBestVisibleMatching(
-            keywords = listOf("send", "भेजें", "submit"),
-            rejectKeywords = listOf("voice", "audio", "camera", "attach", "emoji"),
-            targetYFrac = 0.88f,
-            targetXFrac = 0.90f
+
+        val target = contactName.lowercase().trim()
+        val firstWord = target.split(" ").firstOrNull().orEmpty()
+
+        for (n in nodes) {
+            if (n.className?.toString()?.contains("EditText", ignoreCase = true) == true) continue
+            val r = Rect()
+            n.getBoundsInScreen(r)
+            if (r.top < searchBottom) continue
+            val lbl = labelOf(n)
+            if (lbl.isEmpty()) continue
+            if (lbl.contains("meta ai") || lbl.contains("ask meta")) continue
+            if (lbl.contains(target) || (firstWord.length >= 2 && lbl.contains(firstWord))) {
+                if (clickNodeOrTap(n)) return true
+            }
+        }
+        return false
+    }
+
+    private fun setTextInFirstEditable(text: String): Boolean {
+        val root = rootInActiveWindow ?: return false
+        val nodes = mutableListOf<AccessibilityNodeInfo>()
+        collectVisibleNodes(root, nodes, 0)
+        val edit = nodes.firstOrNull {
+            it.className?.toString()?.contains("EditText", ignoreCase = true) == true || it.isEditable
+        } ?: return false
+        edit.performAction(AccessibilityNodeInfo.ACTION_FOCUS)
+        val args = Bundle().apply {
+            putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, text)
+        }
+        return edit.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, args)
+    }
+
+    private fun setTextInMessageBox(text: String): Boolean {
+        val root = rootInActiveWindow ?: return false
+        val nodes = mutableListOf<AccessibilityNodeInfo>()
+        collectVisibleNodes(root, nodes, 0)
+        val edits = nodes.filter {
+            it.className?.toString()?.contains("EditText", ignoreCase = true) == true || it.isEditable
+        }
+        val box = edits.maxByOrNull {
+            val r = Rect()
+            it.getBoundsInScreen(r)
+            r.bottom
+        } ?: return false
+        box.performAction(AccessibilityNodeInfo.ACTION_FOCUS)
+        val args = Bundle().apply {
+            putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, text)
+        }
+        return box.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, args)
+    }
+
+    private fun clickSendButton(): Boolean {
+        return clickVisibleMatching(
+            includeKeywords = listOf("send", "भेजें"),
+            rejectKeywords = listOf("send money", "send file")
         )
     }
 
-    private fun findMessageInputNode(root: AccessibilityNodeInfo, targetPkg: String): AccessibilityNodeInfo? {
-        val idCandidates = listOf("$targetPkg:id/entry", "com.whatsapp:id/entry", "com.whatsapp.w4b:id/entry")
-        for (id in idCandidates) {
-            try {
-                val found = root.findAccessibilityNodeInfosByViewId(id)
-                for (n in found) {
-                    if (n != null && n.isVisibleToUser && n.isEditable) {
-                        return n
-                    }
-                }
-            } catch (_: Exception) {}
-        }
-        // Fallback: editable box located in the bottom half of screen (never the top search bar!)
-        val dm = resources.displayMetrics
-        val minY = (dm.heightPixels * 0.45f).toInt()
-        val editables = mutableListOf<AccessibilityNodeInfo>()
-        collectEditables(root, editables, 0)
-        return editables.firstOrNull { node ->
-            val r = Rect()
-            node.getBoundsInScreen(r)
-            node.isVisibleToUser && r.top >= minY
-        }
-    }
-
-    private fun findTopEditableNode(root: AccessibilityNodeInfo): AccessibilityNodeInfo? {
-        val editables = mutableListOf<AccessibilityNodeInfo>()
-        collectEditables(root, editables, 0)
-        val dm = resources.displayMetrics
-        return editables
-            .filter { it.isVisibleToUser }
-            .minByOrNull { node ->
-                val r = Rect()
-                node.getBoundsInScreen(r)
-                if (r.top >= 0) r.top else dm.heightPixels
-            }
-    }
-
-    private fun collectEditables(node: AccessibilityNodeInfo?, out: MutableList<AccessibilityNodeInfo>, depth: Int) {
-        if (node == null || depth > 22) return
-        if (node.isEditable) out.add(node)
-        for (i in 0 until node.childCount) {
-            collectEditables(node.getChild(i), out, depth + 1)
-        }
-    }
-
-    private fun hasVisibleHeaderMatch(root: AccessibilityNodeInfo, cleanName: String): Boolean {
-        val dm = resources.displayMetrics
-        val maxHeaderY = (dm.heightPixels * 0.20f).toInt()
-        val q = cleanName.lowercase()
-        val matches = mutableListOf<AccessibilityNodeInfo>()
-        collectVisibleCandidates(root, listOf(q), emptyList(), false, maxHeaderY, matches, 0)
-        return matches.any { n ->
-            val r = Rect()
-            n.getBoundsInScreen(r)
-            r.top >= 0 && r.bottom <= maxHeaderY
-        }
-    }
-
-    private fun clickContactResultRow(root: AccessibilityNodeInfo, cleanName: String, minTopY: Int): Boolean {
-        val q = cleanName.lowercase()
-        val candidates = mutableListOf<AccessibilityNodeInfo>()
-        collectVisibleCandidates(root, listOf(q), emptyList(), false, Int.MAX_VALUE, candidates, 0)
-        val dm = resources.displayMetrics
-        val filtered = candidates.filter { n ->
-            if (n.isEditable) return@filter false
-            val viewId = (n.viewIdResourceName ?: "").lowercase()
-            if (viewId.contains("search_src_text") || viewId.contains("search_input")) return@filter false
-            val r = Rect()
-            n.getBoundsInScreen(r)
-            r.width() > 20 && r.height() > 16 && r.top >= minTopY && r.bottom <= dm.heightPixels
-        }
-        val best = filtered.minByOrNull { n ->
-            val txt = (n.text?.toString() ?: "").trim().lowercase()
-            val desc = (n.contentDescription?.toString() ?: "").trim().lowercase()
-            val r = Rect()
-            n.getBoundsInScreen(r)
-            val exactPenalty = if (txt == q || desc == q) 0 else 5000
-            exactPenalty + r.top
-        } ?: return false
-
-        return performNodeClick(best)
-    }
-
-    private fun clickBestVisibleMatching(
-        keywords: List<String>,
-        rejectKeywords: List<String>,
-        targetYFrac: Float,
-        targetXFrac: Float
-    ): Boolean {
-        val root = rootInActiveWindow ?: return false
-        val dm = resources.displayMetrics
-        val screenW = dm.widthPixels
-        val screenH = dm.heightPixels
-        val targetX = screenW * targetXFrac
-        val targetY = screenH * targetYFrac
-
-        val candidates = mutableListOf<AccessibilityNodeInfo>()
-        collectVisibleCandidates(root, keywords, rejectKeywords, true, screenH, candidates, 0)
-        if (candidates.isEmpty()) return false
-
-        val best = candidates.minByOrNull { n ->
-            val r = Rect()
-            n.getBoundsInScreen(r)
-            val txt = (n.text?.toString() ?: "").trim().lowercase()
-            val desc = (n.contentDescription?.toString() ?: "").trim().lowercase()
-            val isExact = keywords.any { k ->
-                val kl = k.lowercase()
-                txt == kl || desc == kl
-            }
-            val exactPenalty = if (isExact) 0f else 1200f
-            val dy = abs(r.exactCenterY() - targetY)
-            val dx = abs(r.exactCenterX() - targetX) * 0.35f
-            exactPenalty + dy + dx
-        } ?: return false
-
-        return performNodeClick(best)
-    }
-
-    private fun collectVisibleCandidates(
-        node: AccessibilityNodeInfo?,
-        keywords: List<String>,
-        rejectKeywords: List<String>,
-        enforceViewport: Boolean,
-        maxBottomY: Int,
-        out: MutableList<AccessibilityNodeInfo>,
-        depth: Int
-    ) {
-        if (node == null || depth > 24 || out.size >= 40) return
-        val dm = resources.displayMetrics
-        val r = Rect()
-        node.getBoundsInScreen(r)
-        val onScreen = node.isVisibleToUser &&
-            r.width() > 14 &&
-            r.height() > 14 &&
-            r.left >= 0 &&
-            r.right <= dm.widthPixels + 10 &&
-            r.bottom > 0 &&
-            r.bottom <= maxBottomY &&
-            (!enforceViewport || (r.top >= (dm.heightPixels * 0.08f).toInt() && r.bottom <= (dm.heightPixels * 0.96f).toInt()))
-
-        if (onScreen) {
-            val txt = (node.text?.toString() ?: "").trim().lowercase()
-            val desc = (node.contentDescription?.toString() ?: "").trim().lowercase()
-            val combined = "$txt $desc".trim()
-            if (combined.isNotBlank()) {
-                val rejected = rejectKeywords.any { rk ->
-                    val rkl = rk.lowercase()
-                    rkl.isNotBlank() && (txt == rkl || desc == rkl || combined.contains(rkl))
-                }
-                if (!rejected) {
-                    val matched = keywords.any { kw ->
-                        val kl = kw.lowercase()
-                        kl.isNotBlank() && (txt == kl || desc == kl || txt.contains(kl) || desc.contains(kl))
-                    }
-                    if (matched) {
-                        out.add(node)
-                    }
-                }
-            }
-        }
-        for (i in 0 until node.childCount) {
-            collectVisibleCandidates(node.getChild(i), keywords, rejectKeywords, enforceViewport, maxBottomY, out, depth + 1)
-        }
-    }
-
-    private fun performNodeClick(target: AccessibilityNodeInfo): Boolean {
-        var curr: AccessibilityNodeInfo? = target
-        var steps = 0
-        while (curr != null && steps < 6) {
-            if (curr.isClickable && curr.isEnabled) {
-                return curr.performAction(AccessibilityNodeInfo.ACTION_CLICK)
-            }
-            curr = curr.parent
-            steps++
-        }
-        val bounds = Rect()
-        target.getBoundsInScreen(bounds)
-        return tapCoordinates(bounds.exactCenterX(), bounds.exactCenterY())
-    }
-
-    private fun setNodeText(node: AccessibilityNodeInfo, text: String): Boolean {
-        val args = Bundle()
-        args.putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, text)
-        return node.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, args)
-    }
-
-    private fun swipeVertical(startFrac: Float, endFrac: Float): Boolean {
+    private fun swipeVertical(startYRatio: Float, endYRatio: Float): Boolean {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.N) return false
-        val dm = resources.displayMetrics
-        val x = dm.widthPixels * 0.5f
+        val w = screenWidth().toFloat()
+        val h = screenHeight().toFloat()
         val path = Path().apply {
-            moveTo(x, dm.heightPixels * startFrac)
-            lineTo(x, dm.heightPixels * endFrac)
+            moveTo(w * 0.5f, h * startYRatio)
+            lineTo(w * 0.5f, h * endYRatio)
         }
         val gesture = GestureDescription.Builder()
-            .addStroke(GestureDescription.StrokeDescription(path, 0L, 260L))
+            .addStroke(GestureDescription.StrokeDescription(path, 0, 260))
             .build()
         return dispatchGesture(gesture, null, null)
     }
 
-    private fun tapCenter(): Boolean {
-        val dm = resources.displayMetrics
-        return tapCoordinates(dm.widthPixels * 0.5f, dm.heightPixels * 0.45f)
+    private fun tapCenter(): Boolean = tapAt(0.5f, 0.5f)
+
+    private fun tapAt(xRatio: Float, yRatio: Float): Boolean {
+        return tapPoint(screenWidth() * xRatio, screenHeight() * yRatio)
     }
 
-    private fun doubleTapCenter(): Boolean = doubleTapAt(0.5f, 0.45f)
-
-    private fun doubleTapAt(xFrac: Float, yFrac: Float): Boolean {
-        val dm = resources.displayMetrics
-        val x = dm.widthPixels * xFrac
-        val y = dm.heightPixels * yFrac
-        val first = tapCoordinates(x, y)
-        handler.postDelayed({ tapCoordinates(x, y) }, 120L)
-        return first
-    }
-
-    private fun tapCoordinates(x: Float, y: Float): Boolean {
+    private fun tapPoint(x: Float, y: Float): Boolean {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.N) return false
         val path = Path().apply { moveTo(x, y) }
         val gesture = GestureDescription.Builder()
-            .addStroke(GestureDescription.StrokeDescription(path, 0L, 70L))
+            .addStroke(GestureDescription.StrokeDescription(path, 0, 60))
             .build()
         return dispatchGesture(gesture, null, null)
+    }
+
+    private fun doubleTapCenter(): Boolean = doubleTapAt(0.5f, 0.5f)
+
+    private fun doubleTapAt(xRatio: Float, yRatio: Float): Boolean {
+        if (!tapAt(xRatio, yRatio)) return false
+        handler.postDelayed({ tapAt(xRatio, yRatio) }, 110)
+        return true
     }
 }
