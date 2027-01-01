@@ -71,6 +71,41 @@
                 android:name="android.appwidget.provider"
                 android:resource="@xml/widget_alfred_info" />
         </receiver>
+        <receiver
+            android:name=".AlfredOrbWidgetProvider"
+            android:exported="true"
+            android:label="ALFRED Voice Orb">
+            <intent-filter>
+                <action android:name="android.appwidget.action.APPWIDGET_UPDATE" />
+            </intent-filter>
+            <meta-data
+                android:name="android.appwidget.provider"
+                android:resource="@xml/widget_alfred_orb_info" />
+        </receiver>
+
+        <receiver
+            android:name=".AlfredVillainWidgetProvider"
+            android:exported="true"
+            android:label="VILLAIN Command Core">
+            <intent-filter>
+                <action android:name="android.appwidget.action.APPWIDGET_UPDATE" />
+            </intent-filter>
+            <meta-data
+                android:name="android.appwidget.provider"
+                android:resource="@xml/widget_alfred_villain_info" />
+        </receiver>
+
+        <receiver
+            android:name=".AlfredDockWidgetProvider"
+            android:exported="true"
+            android:label="ALFRED Tactical Dock">
+            <intent-filter>
+                <action android:name="android.appwidget.action.APPWIDGET_UPDATE" />
+            </intent-filter>
+            <meta-data
+                android:name="android.appwidget.provider"
+                android:resource="@xml/widget_alfred_dock_info" />
+        </receiver>
     </application>
 
 </manifest>
