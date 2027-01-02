@@ -326,6 +326,16 @@ webView.loadUrl(if (!widgetUrl.isNullOrBlank()) widgetUrl else APP_URL)
         @JavascriptInterface
         fun setWallpaperPersona(persona: String) {
             try {
+                @JavascriptInterface
+        fun setWallpaperVoiceLevel(level: Int, speaking: Int) {
+            try {
+                val prefs = getSharedPreferences("alfred_wallpaper", android.content.Context.MODE_PRIVATE)
+                prefs.edit()
+                    .putInt("voice_level", level.coerceIn(0, 100))
+                    .putInt("voice_speaking", if (speaking != 0) 1 else 0)
+                    .apply()
+            } catch (_: Exception) {}
+        }
                 val prefs = getSharedPreferences("alfred_wallpaper", android.content.Context.MODE_PRIVATE)
                 prefs.edit().putString("persona", persona).apply()
             } catch (_: Exception) {}
