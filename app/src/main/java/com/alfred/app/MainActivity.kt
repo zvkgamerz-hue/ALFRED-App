@@ -332,6 +332,38 @@ webView.loadUrl(if (!widgetUrl.isNullOrBlank()) widgetUrl else APP_URL)
         }
 
         @JavascriptInterface
+        fun openLiveWallpaperPicker() {
+            try {
+                val intent = Intent(android.app.WallpaperManager.ACTION_CHANGE_LIVE_WALLPAPER).apply {
+                    putExtra(
+                        android.app.WallpaperManager.EXTRA_LIVE_WALLPAPER_COMPONENT,
+                        android.content.ComponentName(
+                            this@MainActivity,
+                            AlfredLiveWallpaperService::class.java
+                        )
+                    )
+                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                }
+                startActivity(intent)
+            } catch (_: Exception) {
+                try {
+                    startActivity(
+                        Intent(android.app.WallpaperManager.ACTION_LIVE_WALLPAPER_CHOOSER).apply {
+                            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                        }
+                    )
+                } catch (_: Exception) {}
+            }
+        }
+        @JavascriptInterface
+        fun setWallpaperPersona(persona: String) {
+            try {
+                val prefs = getSharedPreferences("alfred_wallpaper", android.content.Context.MODE_PRIVATE)
+                prefs.edit().putString("persona", persona).apply()
+            } catch (_: Exception) {}
+        }
+
+        @JavascriptInterface
         fun isAppInForeground(): Boolean = isForeground
 
         @JavascriptInterface
